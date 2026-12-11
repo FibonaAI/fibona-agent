@@ -10,7 +10,7 @@ Records relate in fixed ways: a response answers a request, a cell end answers a
 
 ## Persistence
 
-Session can stay in memory or be written to a file. When written to a file, a record is added to memory only after it is written successfully; a failed write raises an error. When a file is loaded, only an incomplete last record is repaired; any other damage is reported as an error and the file is left unchanged.
+Session can stay in memory or be written to a file. When written to a file, a record is added to memory only after it is written successfully; a failed write raises an error. When a file is loaded, an unfinished last record is dropped; other damage is reported as an error.
 
 ## Conversion to model input
 
