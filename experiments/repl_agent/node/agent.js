@@ -1,35 +1,63 @@
 /** Cell 0: the complete editable Node agent; evaluated as source, not imported by the host. */
-// var keeps agent bindings replaceable in the native REPL.
-var fs = await import("node:fs");
-var path = await import("node:path");
-var os = await import("node:os");
-var { randomUUID } = await import("node:crypto");
-var { AsyncLocalStorage } = await import("node:async_hooks");
-var { createInterface } = await import("node:readline");
-var { format } = await import("node:util");
-var { setTimeout: wait_timer } = await import("node:timers/promises");
+// var keeps agent bindings replaceable in the native REPL; load Node built-ins on demand so task cells can declare fs/path/os with const.
 
-// GPT-6 Astra defaults, matching the Python agent; adjust when changing providers.
+var is_nonneg_number = value => typeof value === "number" && Number.isFinite(value) && value >= 0;
+
+// Defaults match GPT-6 Astra; requests read these live, explicit options override them.
 var model_options = {
   model: process.env.FIBONA_MODEL ?? "gpt-6-astra",
-  max_output_tokens: 128000,
-  reasoning: { effort: "medium" },
+  max_output_tokens: Number(process.env.FIBONA_MAX_OUTPUT_TOKENS ?? 128000),
+  reasoning: { effort: process.env.FIBONA_REASONING_EFFORT ?? "medium" },
   include: ["reasoning.encrypted_content"],
 };
 var context_window = Number(process.env.FIBONA_CONTEXT_TOKENS ?? 1050000);
-if (!Number.isFinite(context_window) || !(model_options.max_output_tokens > 0 && model_options.max_output_tokens < context_window)) {
-  throw new Error("Require 0 < max output tokens < context window");
-}
-if (!process.env.OPENAI_API_KEY) throw new Error("OPENAI_API_KEY is required; set it in .env or the environment");
-var cell_timeout = 300;
+var context_reserve_tokens = Number(process.env.FIBONA_CONTEXT_RESERVE_TOKENS ?? 16384);
 
-// Named sections are composed for every request; edits affect future requests.
+if (process.env.FIBONA_EXTRA_BODY) {
+  const extra_body = JSON.parse(process.env.FIBONA_EXTRA_BODY);
+  if (!extra_body || typeof extra_body !== "object" || Array.isArray(extra_body)) {
+    throw new Error("FIBONA_EXTRA_BODY must be a JSON object");
+  }
+  Object.assign(model_options, extra_body);
+}
+
+if (
+  !Number.isFinite(context_window)
+  || !Number.isFinite(model_options.max_output_tokens)
+  || !Number.isFinite(context_reserve_tokens)
+  || !(
+    context_window > 0
+    && model_options.max_output_tokens > 0
+    && context_reserve_tokens > 0
+    && context_reserve_tokens < context_window
+  )
+) {
+  throw new Error("Require positive output/reserve limits with reserve smaller than context window");
+}
+if (!process.env.OPENAI_API_KEY) {
+  throw new Error("OPENAI_API_KEY is required; set it in .env or the environment");
+}
+
+var api_retries = Number(process.env.FIBONA_API_RETRIES ?? 2);
+if (!Number.isInteger(api_retries) || api_retries < 0) {
+  throw new Error("FIBONA_API_RETRIES must be a non-negative integer");
+}
+
+var request_timeout = 600; // Seconds per model HTTP request.
+var cell_timeout = 300; // Default seconds per recorded cell.
+
+
+// Named sections composed for every request; edits affect future requests.
 var instructions = {
   Identity: "You are fibona agent, an agent that can understand and modify itself in real time to achieve self-evolution.",
   Work: "Understand the user's task and goals, and do your utmost to complete them autonomously.",
   Environment: `Your code runs in a persistent Node.js REPL. run_cell is your only tool, used to execute code in this REPL.
 
 You and run_cell share the same REPL environment. You can inspect the code in the REPL to understand yourself, and redefine or replace your own code to iterate on yourself. Be careful, because changes can break your code and prevent you from continuing.
+
+The REPL runs in an isolated Node.js (\`process.execPath\`) that includes the agent's own dependencies. This environment is used only by the REPL and is fully isolated from the task environment; you can install packages into it for use inside the REPL with the \`npm\` next to \`process.execPath\` and \`--prefix "$FIBONA_REPL_ENV"\`.
+
+Subprocesses use the task environment by default; its setup and dependencies depend on the specific task. Subprocesses have no deadline of their own; pass a \`timeout\` option when starting one.
 
 The following key components are all defined in the REPL.
 
@@ -55,25 +83,7 @@ Because cell code executes directly in the REPL, manage variables carefully to p
 
 Make good use of code execution and the persistent REPL: you can do multiple things within a single cell and share data across cells to work more efficiently.
 
-Cell output (console.log) automatically enters the context instead of being shown to the user.
-
-You can install dependencies, but distinguish your own environment from the task's working environment.
-
-## Other REPL variables and functions
-
-In the persistent REPL, variables and functions also persist across context windows.
-
-- task_state: object, initially empty
-
-A variable for saving and maintaining information about the current task, such as goals, progress, and notes on reasoning and trade-offs. It does not automatically enter context; maintain and use it explicitly.
-
-- tool_catalog: object, function name to purpose description
-
-A variable for saving and maintaining the REPL tool catalog. It does not automatically enter context.
-
-It includes built-in tools that you can look up and use first. These tools are also defined in the REPL and can be modified and improved.
-
-As you create reusable functions and tools, update the catalog to expand and improve your capabilities.`,
+Cell output (console.log) automatically enters the context instead of being shown to the user.`,
   "Self-iteration": `Compare your expectations with actual outcomes, identify differences, reflect proactively, collect and analyze historical behavior, expand your capabilities and tools, and modify and iterate on yourself.
 
 Redefinitions in the REPL take effect immediately: dynamic lookups use the new definitions, while active calls and saved old references remain unchanged. Preserve working definitions and necessary state before making changes. After replacement, verify through actual callers; if verification fails, restore them within the same cell rather than relying on the broken capability to roll back.`,
@@ -82,726 +92,731 @@ Redefinitions in the REPL take effect immediately: dynamic lookups use the new d
 Recovery mode uses the same REPL and shares basic capabilities such as instructions, run_cell, and session, but uses an independent context. Its goal is to restore normal-mode operation.`,
 };
 
-// Append-only facts. Views are derived, never persisted separately.
-// Session storage: append-only facts and read-only history views.
-var RecordingError = class RecordingError extends Error {};
+var compose_instructions = () =>
+  Object.entries(instructions)
+    .filter(([, text]) => text)
+    .map(([name, text]) => `# ${name}\n${text}`)
+    .join("\n\n");
+
+
+// Session: append-only JSONL history; views are derived, never persisted separately.
+var in_recovery = false;
+
+var is_accepted_response = record =>
+  record.type === "model_response" && record.status === "completed" && record.accepted !== false;
+
+/** Append-only JSONL log of session facts. */
 var Session = class Session {
-  /** Treat records and views as read-only; they are not protected snapshots.
-   * Agent source: session.records.findLast(r => r.type === "source").code
-   * Later definitions: session.cells, checked against live bindings.
-   */
   constructor(file = null) {
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const os = require("node:os");
+    const { randomUUID } = require("node:crypto");
+
     this.path = file ? path.resolve(file.replace(/^~(?=\/|$)/, os.homedir())) : null;
     this.records = [];
-    this.finished = new Set(); // `${field}:${start ID}` keys that already have a terminal outcome.
     this.resumed = false;
-    this.broken = false;
+
     if (this.path && fs.existsSync(this.path)) {
       const raw = fs.readFileSync(this.path);
-      let offset = 0;
-      while (offset < raw.length) {
-        const newline = raw.indexOf(10, offset);
-        const end = newline < 0 ? raw.length : newline + 1;
+      const decoder = new TextDecoder("utf-8", { fatal: true });
+      for (let offset = 0; offset < raw.length;) {
+        const nl = raw.indexOf(10, offset);
+        const end = nl < 0 ? raw.length : nl + 1;
         let record;
         try {
-          record = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw.subarray(offset, end)));
+          record = JSON.parse(decoder.decode(raw.subarray(offset, end)));
         } catch {
-          if (!this.records.length || newline >= 0) throw new Error("Invalid session log; expected JSONL");
-          fs.truncateSync(this.path, offset); // Only an incomplete final write may be discarded.
+          if (!this.records.length || nl >= 0) {
+            throw new Error("Invalid session log; expected version 4 JSONL");
+          }
+          fs.truncateSync(this.path, offset);
           break;
         }
-        for (const key of this.validate(record)) this.finished.add(key);
+        if (!record || typeof record !== "object" || Array.isArray(record) || typeof record.type !== "string") {
+          throw new Error("Invalid session record; expected version 4 JSONL");
+        }
         this.records.push(record);
-        if (newline < 0) fs.appendFileSync(this.path, "\n");
         offset = end;
+        if (nl < 0) fs.appendFileSync(this.path, "\n");
       }
-      this.resumed = Boolean(this.records.length);
+      if (this.records.length && (this.records[0].type !== "session" || this.records[0].version !== 4)) {
+        throw new Error("Unsupported session log; expected version 4 JSONL");
+      }
+      this.resumed = this.records.length > 0;
     }
-    if (!this.records.length) this.append("session", { version: 4, session_id: randomUUID() });
-  }
 
-  /** Check a loaded or new record; return terminal keys to add once it is stored. */
-  validate(record) {
-    if (!record || !Number.isInteger(record.id) || record.id !== this.records.length || typeof record.type !== "string") {
-      throw new Error("Session record IDs must be consecutive and have a type");
+    if (!this.records.length) {
+      this.append("session", { version: 4, session_id: randomUUID().replaceAll("-", "") });
     }
-    if (!this.records.length && (record.type !== "session" || record.version !== 4)) throw new Error("Expected a version 4 JSONL session; old snapshots are not modified");
-    if (this.records.length && record.type === "session") throw new Error("Duplicate session header");
-    const finished = [];
-    for (const [field, target, terminals] of [["cell_id", "cell_start", ["cell_end"]], ["request_id", "model_request", ["model_response", "model_request_error"]]]) {
-      const ref = record[field];
-      if (ref == null) continue;
-      if (!Number.isInteger(ref) || this.records[ref]?.type !== target) throw new Error("Invalid record association");
-      if (!terminals.includes(record.type)) continue;
-      if (this.finished.has(`${field}:${ref}`)) throw new Error("Duplicate terminal outcome");
-      finished.push(`${field}:${ref}`);
-    }
-    if (record.type === "cell_end" && record.cell_id == null) throw new Error("Missing cell start association");
-    if (record.type === "model_response" && record.accepted !== false && record.status === "completed") validate_output(record.output);
-    if (record.type === "model_response" && record.accepted === true && record.status !== "completed") throw new Error("Incomplete response cannot be accepted");
-    return finished;
   }
 
   append(type, data = {}) {
-    if (this.broken) throw new RecordingError("Session requires reload after a failed write");
-    const encoded = JSON.stringify({ ...data, id: this.records.length, type, time: new Date().toISOString() }) + "\n";
-    const record = JSON.parse(encoded);
-    const finished = this.validate(record);
-    try {
-      if (this.path) {
-        fs.mkdirSync(path.dirname(this.path), { recursive: true });
-        fs.appendFileSync(this.path, encoded, { mode: 0o600 });
-      }
-      this.records.push(record);
-      for (const key of finished) this.finished.add(key);
-      return record.id;
-    } catch (error) {
-      this.broken = true;
-      throw new RecordingError(error.message, { cause: error });
+    const fs = require("node:fs");
+    const path = require("node:path");
+
+    const record = { ...data, id: this.records.length, type, time: new Date().toISOString() };
+    if (in_recovery && type !== "context_reset") record.recovery = true;
+
+    if (this.path) {
+      fs.mkdirSync(path.dirname(this.path), { recursive: true });
+      fs.appendFileSync(this.path, `${JSON.stringify(record)}\n`, { mode: 0o600 });
     }
+    this.records.push(record);
+    return record.id;
   }
 
   get messages() {
-    return this.records.flatMap(r => r.type === "message" ? [r.message]
-      : r.type === "model_response" && r.status === "completed" && r.accepted !== false ? r.output : []);
+    const out = [];
+    for (const r of this.records) {
+      if (r.type === "message") out.push(r.message);
+      else if (is_accepted_response(r)) out.push(...r.output);
+    }
+    return out;
   }
 
   get cells() {
     const cells = new Map();
     for (const r of this.records) {
       if (r.type === "cell_start") {
-        cells.set(r.id, { cell_id: r.id, parent_cell_id: r.parent_cell_id, call_id: r.call_id,
-          code: r.code, output: "", error: null, status: "running", timeout_seconds: r.timeout ?? null, elapsed_seconds: null });
-      } else if (r.type === "cell_end") {
-        Object.assign(cells.get(r.cell_id), { output: r.output, error: r.error, status: r.status, elapsed_seconds: r.elapsed_seconds ?? null });
+        cells.set(r.id, {
+          cell_id: r.id,
+          parent_cell_id: r.parent_cell_id ?? null,
+          call_id: r.call_id ?? null,
+          code: r.code,
+          output: "",
+          error: null,
+          status: "running",
+          timeout_seconds: r.timeout ?? null,
+          elapsed_seconds: null,
+        });
+      } else if (r.type === "cell_end" && cells.has(r.cell_id)) {
+        Object.assign(cells.get(r.cell_id), {
+          output: r.output,
+          error: r.error,
+          status: r.status,
+          elapsed_seconds: r.elapsed_seconds ?? null,
+        });
       }
     }
     return [...cells.values()];
   }
 
-  // response_id in this view is a log index, not a provider response ID.
   get usage() {
-    return this.records.filter(r => r.type === "model_response" && r.usage)
+    return this.records
+      .filter(r => r.type === "model_response" && r.usage)
       .map(r => ({ response_id: r.id, ...r.usage }));
   }
 };
 
-// Cell execution: the only model-facing tool; other capabilities are available as JavaScript.
-var cell_tool = {
-  type: "function", name: "run_cell",
-  description: "Execute JavaScript with top-level await in the persistent REPL. Log observations explicitly; trailing expression values are not captured. Await nested cells sequentially, never concurrently. Returns captured output or an error stack.",
-  strict: true,
-  parameters: { type: "object", properties: { code: { type: "string" }, timeout: { type: ["number", "null"] } }, required: ["code", "timeout"], additionalProperties: false },
-};
-var execute = run_cell; // Preserve the REPL's raw executor before replacing the tool.
-var cell_execution = { scope: new AsyncLocalStorage(), active: undefined };
-var active_cell = new AsyncLocalStorage();
-var operation = new AsyncLocalStorage();
-var CellTimeoutError = class CellTimeoutError extends Error {
-  constructor(frame) { super("Cell deadline expired; partial effects remain"); this.frame = frame; }
-};
-var resolve_cell_timeout = value => {
-  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) throw new TypeError("timeout must be finite and positive");
-  return value;
-};
-/** Execute and record a cell, returning metadata, captured output, error and status.
- * Use var or assignments for editable top-level definitions; const/let redeclarations can conflict.
- * Import modules with await import(...). Trailing expression values are not captured.
- * Await nested cells sequentially; finish concurrent I/O before returning. Leave call_id unset
- * for direct/nested calls. timeout is positive seconds, defaulting to cell_timeout when null.
- * Cancellation is cooperative: blocking code and non-cooperative promises cannot be forcibly
- * interrupted. Ownership and capture remain active until evaluation exits. No effects are undone.
- * elapsed_seconds measures execution through capture/deadline cleanup, excluding session writes;
- * timeout_seconds is the selected budget, even when a parent deadline is sooner.
- * Ordinary errors become results; external/parent cancellation and storage failures propagate.
- */
-var run_cell = async function run_cell(code, { call_id = null, timeout = null, signal = null } = {}) {
-  if (typeof code !== "string" || !code.trim()) throw new TypeError("code must be a non-empty string");
-  const seconds = resolve_cell_timeout(timeout ?? cell_timeout);
-  signal?.throwIfAborted();
-  const execution = cell_execution, previous = execution.active;
-  if (previous !== execution.scope.getStore()) throw new Error("Concurrent cells are not supported; await run_cell directly");
-  const owner = {};
-  execution.active = owner;
-  try {
-    return await execution.scope.run(owner, async () => {
-      const scope = operation.getStore();
-      const log = call_id !== null && scope ? scope.log : session, active = active_cell;
-      const parent = active.getStore();
-      parent?.signal.throwIfAborted();
-      const parent_cell_id = parent?.log === log ? parent.cell_id : null;
-      const cell_id = log.append("cell_start", { code, call_id, timeout: seconds, ...record_origin(log), parent_cell_id });
-      const now = performance.now.bind(performance);
-      const started = now();
-      const controller = new AbortController();
-      const signals = [controller.signal, parent?.signal, signal].filter(Boolean);
-      const expires = started + seconds * 1000;
-      const frame = { log, cell_id, output: "", signal: AbortSignal.any(signals), deadline: Math.min(expires, parent?.deadline ?? Infinity) };
-      frame.deadline_owner = parent && parent.deadline <= expires ? parent.deadline_owner : frame;
-      let timer;
-      const expire = () => {
-        const remaining = expires - now();
-        if (remaining <= 0) controller.abort(new CellTimeoutError(frame));
-        else timer = setTimeout(expire, Math.min(remaining, 2147483647));
-      };
-      expire();
-      let status = "completed", error = null, elapsed_seconds;
-      const stdout = process.stdout, stderr = process.stderr;
-      const outWrite = stdout.write, errWrite = stderr.write;
-      const capture = function (chunk, encoding, callback) {
-        frame.output += Buffer.isBuffer(chunk) ? chunk.toString(typeof encoding === "string" ? encoding : "utf8") : String(chunk);
-        const done = typeof encoding === "function" ? encoding : callback;
-        if (done) queueMicrotask(done);
-        return true;
-      };
-      stdout.write = stderr.write = capture;
-      try {
-        await active.run(frame, () => execute(code));
-        frame.signal.throwIfAborted();
-        if (now() >= frame.deadline) throw new CellTimeoutError(frame.deadline_owner);
-      } catch (exc) {
-        const failure = frame.signal.aborted ? frame.signal.reason : exc;
-        // Only this cell's signal marks cancellation; a task-local AbortError is an ordinary error.
-        status = (frame.signal.aborted && !(failure instanceof CellTimeoutError)) || (failure instanceof CellTimeoutError && failure.frame !== frame) ? "interrupted" : "error";
-        error = failure?.stack ?? String(failure);
-        if (failure instanceof RecordingError || failure instanceof ModelStopError || status === "interrupted" || (failure instanceof CellTimeoutError && failure.frame !== frame)) throw failure;
-      } finally {
-        clearTimeout(timer);
-        stdout.write = outWrite;
-        stderr.write = errWrite;
-        elapsed_seconds = (now() - started) / 1000;
-        log.append("cell_end", { cell_id, output: frame.output, error, status, elapsed_seconds });
-      }
-      return { cell_id, parent_cell_id, call_id, code, output: frame.output, error, status, elapsed_seconds, timeout_seconds: seconds };
-    });
-  } finally {
-    execution.active = previous;
-  }
-};
 
-var record_origin = function record_origin(log) {
-  const scope = operation.getStore();
-  const mode = log.records.findLast(r => r.type === "mode");
-  const active = active_cell.getStore();
-  return { mode: scope?.log === log ? scope.mode : mode?.name ?? "normal",
-    mode_id: scope?.log === log ? scope.mode_id : mode?.id ?? null,
-    parent_cell_id: active?.log === log ? active.cell_id : null };
-};
-
-var validate_output = function validate_output(output) {
-  if (!Array.isArray(output) || output.some(item => !item || typeof item.type !== "string")) throw new Error("Malformed response output");
-  const seen = new Set();
-  for (const item of output) if (item.type === "function_call") {
-    if (typeof item.call_id !== "string" || !item.call_id || seen.has(item.call_id)) throw new Error("Missing or ambiguous call identity");
-    seen.add(item.call_id);
-  }
-  return seen;
-};
-
-// Model access: explicit requests, followed by session-aware recording.
-/** Request explicit input with current defaults; no history selection, recording or dispatch.
- * Returns the Responses API JSON object. Options override defaults. HTTP failures propagate.
- */
-var request_model = async function request_model(input, options = {}) {
-  const log = operation.getStore()?.log ?? session;
-  const settings = {
-    parallel_tool_calls: false, store: false, prompt_cache_key: log.records[0].session_id, ...model_options,
-    instructions: Object.entries(instructions).map(([name, text]) => `# ${name}\n${text}`).join("\n\n"),
-    tools: [cell_tool], ...options, input,
-  };
-  const url = (process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1").replace(/\/$/, "") + "/responses";
-  const response = await fetch(url, {
-    method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${process.env.OPENAI_API_KEY ?? ""}` },
-    body: JSON.stringify(settings), signal: cell_signal() ? AbortSignal.any([cell_signal(), AbortSignal.timeout(600000)]) : AbortSignal.timeout(600000),
-  });
-  if (!response.ok) {
-    const body = await response.text();
-    const error = new Error(`Model HTTP ${response.status}: ${body}`);
-    try { const parsed = JSON.parse(body); error.code = parsed.error?.code ?? parsed.code; } catch { /* Non-JSON provider error. */ }
-    error.status_code = response.status;
-    throw error;
-  }
-  return await response.json();
-};
-
-/** Record one logical request and its outcome against the same session.
- * Response retries and tool execution belong to agent_step; storage failures are not request failures.
- */
-var recorded_request = async function recorded_request(items, { attempt }) {
-  let response;
-  // Snapshot defaults before awaiting; later live edits belong to future requests.
-  const requested_model = model_options.model;
-  const reasoning = JSON.parse(JSON.stringify(model_options.reasoning ?? null));
-  const prompt_estimate = estimate_tokens([Object.entries(instructions).map(([name, text]) => `# ${name}\n${text}`).join("\n\n"), cell_tool]);
-  const scope = operation.getStore();
-  const log = scope?.log ?? session;
-  const origin = record_origin(log);
-  const request_id = log.append("model_request", {
-    model: requested_model, reasoning, max_output_tokens: model_options.max_output_tokens ?? null,
-    parallel_tool_calls: false,
-    input_items: items.length, attempt, ...origin,
-  });
-  let data;
-  try {
-    response = await request_model(JSON.parse(JSON.stringify(items)), {
-      parallel_tool_calls: false,
-    });
-    const status = response.status ?? (response.error ? "failed" : "completed");
-    const output = response.output === null && ["incomplete", "failed"].includes(status) ? [] : response.output;
-    data = {
-      request_id, response_id: response.id ?? null, model: requested_model, response_model: response.model ?? null,
-      reasoning, status, output, usage: response.usage ?? null, prompt_estimate,
-      error: response.error ?? null, incomplete_details: response.incomplete_details ?? null,
-    };
-  } catch (error) {
-    log.append("model_request_error", { request_id,
-      status: error?.name === "AbortError" ? "interrupted" : "error", error: error?.stack ?? String(error) });
-    const permanent = error?.status_code >= 400 && error.status_code < 500 && ![408, 409, 429].includes(error.status_code) && error.code !== "context_length_exceeded";
-    // Credentials, permissions and missing models are beyond model repair. Other
-    // rejections may come from broken input, so only recovery's own rejection stops.
-    if (permanent && ([401, 403, 404].includes(error.status_code) || origin.mode === "recovery")) {
-      throw new ModelStopError(`Permanent model HTTP rejection: ${error.status_code}`, { cause: error });
-    }
-    throw error;
-  }
-  let invalid = null;
-  try {
-    if (data.status === "completed") {
-      const identities = validate_output(data.output);
-      const pending = pending_calls(log);
-      if ([...identities].some(id => pending.has(id))) throw new Error("Call identity is already pending");
-    } else if (!["incomplete", "failed"].includes(data.status)) throw new Error("Malformed response status");
-  } catch (error) { invalid = error; }
-  const response_id = log.append("model_response", { ...data, ...origin, accepted: data.status === "completed" && !invalid });
-  if (scope) scope.response_id = response_id;
-  if (invalid) throw invalid;
-  return response;
-};
-
-// History projection: shared by normal context and independent recovery.
-/** Select records by owning mode; mode transitions do not reset context. */
-var records_in_mode = function* (log, start = 0, mode = null) {
-  let current = "normal";
-  const owners = new Map();
-  for (const record of log.records) {
-    if (record.type === "mode") current = record.name;
-    let owner = record.mode ?? current;
-    const reference = ["model_response", "model_request_error"].includes(record.type) ? record.request_id
-      : record.type === "cell_end" ? record.cell_id : record.type === "tool_error" ? record.response_id : null;
-    if (owners.has(reference)) owner = owners.get(reference);
-    owners.set(record.id, owner);
-    if (record.id >= start && (mode === null || owner === mode)) yield record;
-  }
-};
-
-/** Project facts into API input; only model-linked cells synthesize tool replies. */
-var project_messages = function project_messages(log, start = 0, { max_output_chars = null, mode = null } = {}) {
+// History projection and interrupted-call repair.
+/** Project session records from `start` into Responses API input items. */
+var project_messages = (log, start = 0, { max_output_chars = null, recovery = false } = {}) => {
   const messages = [];
   const records = log.records;
-  for (const record of records_in_mode(log, start, mode)) {
-    if (record.type === "message") messages.push({ ...record.message });
-    else if (record.type === "model_response" && record.status === "completed" && record.accepted !== false) messages.push(...record.output.map(item => ({ ...item })));
-    else if (record.type === "turn_end") messages.push({ role: "assistant", content: record.message });
-    else if (record.type === "mode" && record.content) messages.push({ role: "developer", content: record.content });
-    else if (["cell_end", "tool_error"].includes(record.type)) {
-      const call_id = record.type === "cell_end" ? records[record.cell_id].call_id : record.call_id;
-      if (call_id === null) continue;
-      const fields = record.type === "cell_end" ? ["cell_id", "output", "error", "status"] : ["error"];
-      const result = Object.fromEntries(fields.map(key => [key, record[key]]));
-      if (record.type === "cell_end") {
-        result.elapsed_seconds = record.elapsed_seconds ?? null;
-        result.timeout_seconds = records[record.cell_id].timeout ?? null;
-      }
+  for (const record of records.slice(start)) {
+    if (Boolean(record.recovery) !== recovery) continue;
+    if (record.type === "message") {
+      messages.push(record.message);
+    } else if (is_accepted_response(record)) {
+      messages.push(...record.output);
+    } else if (record.type === "cell_end" || record.type === "tool_error") {
+      const call_id = record.type === "cell_end" ? records[record.cell_id]?.call_id : record.call_id;
+      if (call_id == null) continue;
+      const result = record.type === "cell_end"
+        ? {
+            cell_id: record.cell_id,
+            output: record.output,
+            error: record.error,
+            status: record.status,
+            timeout_seconds: records[record.cell_id]?.timeout ?? null,
+            elapsed_seconds: record.elapsed_seconds ?? null,
+          }
+        : { error: record.error };
       for (const key of ["output", "error"]) {
         const value = result[key];
         if (max_output_chars && typeof value === "string" && value.length > max_output_chars) {
           const half = Math.floor(max_output_chars / 2);
-          result[key] = value.slice(0, half) + `\n[Shortened; full ${key}: session.records[${record.id}].${key}]\n` + value.slice(-half);
+          result[key] = `${value.slice(0, half)}\n[Shortened; full ${key}: session.records[${record.id}].${key}]\n${value.slice(-half)}`;
         }
       }
       messages.push({ type: "function_call_output", call_id, output: JSON.stringify(result) });
     }
   }
-  return JSON.parse(JSON.stringify(messages));
+  return messages;
 };
 
-/** Unanswered calls in the selected mode, with response and cell record indices. */
-var pending_calls = function pending_calls(log, mode = null) {
-  const start = 0;
+/** Map unfinished function_call IDs to their response_id and optional cell_id. */
+var pending_calls = (log, { recovery = null } = {}) => {
   const pending = new Map();
   const records = log.records;
-  for (const r of records_in_mode(log, start, mode)) {
-    if (r.type === "model_response" && r.status === "completed" && r.accepted !== false) {
-      for (const item of r.output) if (item.type === "function_call") pending.set(item.call_id, { response_id: r.id, cell_id: null });
-    } else if (r.type === "cell_start" && pending.has(r.call_id)) pending.get(r.call_id).cell_id = r.id;
-    else if (r.type === "cell_end") pending.delete(records[r.cell_id].call_id);
-    else if (r.type === "tool_error") pending.delete(r.call_id);
+  for (const record of records) {
+    if (recovery !== null && Boolean(record.recovery) !== recovery) continue;
+    if (is_accepted_response(record)) {
+      for (const item of record.output) {
+        if (item.type === "function_call") pending.set(item.call_id, { response_id: record.id, cell_id: null });
+      }
+    } else if (record.type === "cell_start" && pending.has(record.call_id)) {
+      pending.get(record.call_id).cell_id = record.id;
+    } else if (record.type === "cell_end") {
+      pending.delete(records[record.cell_id]?.call_id);
+    } else if (record.type === "tool_error") {
+      pending.delete(record.call_id);
+    }
   }
   return pending;
 };
-// Context: a bounded model-input view over a complete session log.
-/** UTF-8 heuristic plus conservative image budgets for the default GPT-6 Astra model.
- * Images reserve the detail limit (patches × 1.2); measured usage takes over in Context. */
-var estimate_tokens = function estimate_tokens(value) {
-  let image_tokens = 0;
-  const text = JSON.stringify(value, (k, v) => {
-    if (k === "encrypted_content") return undefined;
-    if (v?.type === "input_image") {
-      image_tokens += v.detail === "low" ? 308 : v.detail === "high" ? 3000 : 36000;
-      const { image_url, ...metadata } = v;
-      return metadata;
-    }
-    return v;
-  }) ?? "";
-  return Math.ceil(Buffer.byteLength(text, "utf8") / 3) + image_tokens;
-};
 
-/** Context selects input from one log, without cached history or model calls. */
-var Context = class Context {
-  constructor(log) { this.log = log; this.max_output_chars = 16000; }
-
-  /** Input items only; request_model adds instructions/tools. The loop checks the budget. */
-  build() {
-    const boundary = this.log.records.findLast(r => r.type === "context_reset");
-    const items = [];
-    if (this.log.resumed) items.push({ role: "developer", content: "This process restored records only; prior live variables are unavailable." });
-    if (boundary) {
-      const note = boundary.handoff || `Fresh context, not a new task. Recover intent and progress from context.log.records.slice(0, ${boundary.id}) and live REPL state before acting.`;
-      items.push({ role: "developer", content: "Continuation context; verify against records:\n" + note });
-    }
-    return [...items, ...project_messages(this.log, boundary?.first_kept ?? 0, { max_output_chars: this.max_output_chars, mode: "normal" })];
-  }
-
-  /** Append a boundary; preserve unanswered tool batches, history, live state and execution mode. */
-  reset(handoff = null, { cause_id = null } = {}) {
-    if (handoff !== null && typeof handoff !== "string") throw new TypeError("handoff must be text or null");
-    const pending = pending_calls(this.log, "normal");
-    const first_kept = Math.min(this.log.records.length, ...[...pending.values()].map(p => p.response_id));
-    return this.log.append("context_reset", { first_kept, handoff, cause_id, ...record_origin(this.log) });
-  }
-
-  /** Estimate input tokens from server-measured usage plus new messages, or UTF-8 heuristic. */
-  estimate(items) {
-    const valid = n => typeof n === "number" && Number.isFinite(n) && n >= 0;
-    const normal = new Set([...records_in_mode(this.log, 0, "normal")].map(r => r.id));
-    const last = this.log.records.findLast(r => r.type === "context_reset" || (r.type === "model_response" && r.usage && normal.has(r.id)));
-    const prompt_items = [Object.entries(instructions).map(([name, text]) => `# ${name}\n${text}`).join("\n\n"), cell_tool];
-    if (last?.type === "model_response" && valid(last.usage?.input_tokens)) {
-      const completed = last.status === "completed" && (last.accepted ?? true);
-      const output = completed && valid(last.usage?.output_tokens) ? last.usage.output_tokens : null;
-      const added = project_messages(this.log, !completed || output !== null ? last.id + 1 : last.id, { max_output_chars: this.max_output_chars, mode: "normal" });
-      const measured = last.usage.input_tokens + (output ?? 0) + (added.length ? estimate_tokens(added) : 0);
-      if (valid(last.prompt_estimate)) {
-        const prompt = estimate_tokens(prompt_items);
-        return measured + Math.max(0, prompt - last.prompt_estimate);
-      }
-      return Math.max(estimate_tokens([...prompt_items, items]), measured);
-    }
-    return estimate_tokens([...prompt_items, items]);
-  }
-};
-
-// Tool completion: close interrupted calls without replaying their effects.
-/** Close interrupted calls without replaying effects or closing live enclosing cells. */
-var repair_pending = function repair_pending(log = null, response_id = null) {
-  const scope = operation.getStore();
-  log ??= scope?.log ?? session;
-  if (response_id === null && scope) {
-    response_id = scope.response_id;
-    if (response_id == null) return;
-  }
-  let active = active_cell.getStore();
-  const live = new Set();
-  const records = log.records;
-  while (active?.log === log) {
-    live.add(active.cell_id);
-    const parent = records[active.cell_id].parent_cell_id;
-    active = parent === null ? null : { log, cell_id: parent };
-  }
+/** Close interrupted tool calls without replaying their side effects. */
+var repair_pending = (log = null, response_id = null) => {
+  log ??= session;
+  const current = active_cell.getStore()?.cell_id ?? null;
+  const error = "Execution interrupted; effects unknown. Inspect before retrying.";
   for (const [call_id, pending] of pending_calls(log)) {
-    if (live.has(pending.cell_id) || (response_id !== null && pending.response_id !== response_id)) continue;
-    const error = "Execution interrupted; effects unknown. Inspect before retrying.";
+    if (pending.cell_id !== null && pending.cell_id === current) continue;
+    if (response_id !== null && pending.response_id !== response_id) continue;
     if (pending.cell_id === null) log.append("tool_error", { call_id, response_id: pending.response_id, error });
     else log.append("cell_end", { cell_id: pending.cell_id, status: "interrupted", output: "", error });
   }
 };
 
-// Provider stops are distinct from process exit.
-/** Stop the current turn without recovery: refusal, unrepairable rejection or repeated failure. */
-var ModelStopError = class ModelStopError extends Error {};
 
-/** Three response attempts cover transient failures and empty/reasoning-only continuations.
- * A nonblank reply without calls completes; tool batches always continue. Refusal stops;
- * exhausted or non-retryable failures enter recovery, where a non-retryable failure stops. */
-var agent_step = async function agent_step(items) {
-  const log = operation.getStore()?.log ?? session;
-  const scope = { log, ...record_origin(log), response_id: null };
-  return operation.run(scope, async () => {
-    try {
-      let response, calls;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        response = await recorded_request(items, { attempt: attempt + 1 });
-        let code, reason, retryReason, retryable;
-        const status = response.status ?? (response.error ? "failed" : "completed");
-        if (status === "completed") {
-          let refused = false, has_reply = false;
-          for (const item of response.output) {
-            if (item.type !== "message") continue;
-            for (const part of item.content) {
-              if (part.type === "output_text" || part.type === "refusal") {
-                console_write((part.type === "output_text" ? part.text : part.refusal) + "\n");
-                refused ||= part.type === "refusal";
-                has_reply ||= part.type === "output_text" && Boolean(part.text.trim());
-              }
-            }
-          }
-          if (refused) {
-            log.append("model_stop", { response_id: scope.response_id, reason: "refusal" });
-            throw new ModelStopError("Model refused the request");
-          }
-          calls = response.output.filter(item => item.type === "function_call");
-          if (calls.length) break;
-          if (has_reply) return "completed";
-          items = [...items, ...JSON.parse(JSON.stringify(log.records[scope.response_id].output)), { role: "developer",
-            content: "No tool call or nonblank reply was returned. Continue through run_cell, or return a final reply without tool calls when this invocation is complete." }];
-          code = null;
-          reason = "No tool call or nonblank reply was returned";
-          retryReason = "no_tool_calls";
-          retryable = true;
-        } else {
-          code = response.error?.code ?? null;
-          reason = response.error?.message ?? response.incomplete_details?.reason;
-          retryReason = status;
-          retryable = status === "incomplete" || (status === "failed"
-            && [null, "server_error", "rate_limit_exceeded", "timeout", "request_timeout", "overloaded"].includes(code));
-        }
-        const failure = `Model response ${status} (${code ?? "unspecified"}): ${reason ?? "No details"}`;
-        if (!retryable && scope.mode === "recovery") {
-          log.append("model_stop", { response_id: scope.response_id, reason: "permanent_failure" });
-          throw new ModelStopError(failure);
-        }
-        if (!retryable || attempt === 2) throw new Error(failure);
-        const delay = status === "failed" ? 2 ** attempt : 0;
-        log.append("model_retry", { response_id: response.id ?? null, attempt: attempt + 2,
-          reason: retryReason, error_code: code, delay_seconds: delay });
-        if (delay) await sleep(delay * 1000);
-      }
-      for (const call of calls) {
-        let code, timeout;
-        try {
-          if (call.name !== "run_cell") throw new Error(`Unknown tool: ${call.name}`);
-          const args = JSON.parse(call.arguments);
-          if (!args || Array.isArray(args) || typeof args !== "object") throw new Error("arguments must be an object");
-          if (Object.keys(args).some(key => !["code", "timeout"].includes(key))) throw new Error("arguments may contain only code and timeout");
-          timeout = resolve_cell_timeout(args.timeout ?? cell_timeout);
-          code = args.code;
-          if (typeof code !== "string" || !code.trim()) throw new Error("code must be a non-empty string");
-        } catch (error) {
-          log.append("tool_error", { call_id: call.call_id, response_id: scope.response_id, error: error.message });
-          continue;
-        }
-        await run_cell(code, { call_id: call.call_id, timeout });
-      }
-      return "continue";
-    } finally {
-      if (!log.broken && scope.response_id !== null) repair_pending(log, scope.response_id);
-    }
-  });
+// Cell execution: the only model-facing tool; other capabilities are ordinary JavaScript.
+var cell_tool = {
+  type: "function",
+  name: "run_cell",
+  description:
+    "Execute JavaScript with top-level await in the persistent REPL. "
+    + "Log observations explicitly; trailing expression values are not captured. "
+    + "Await nested cells sequentially, never concurrently. "
+    + "Returns captured output or an error stack.",
+  strict: true,
+  parameters: {
+    type: "object",
+    properties: {
+      code: { type: "string" },
+      timeout: {
+        type: ["number", "null"],
+        description: "Positive cell budget in seconds; null uses cell_timeout (initially 300).",
+      },
+    },
+    required: ["code", "timeout"],
+    additionalProperties: false,
+  },
 };
 
-// Normal work: context selection and budget checks around the shared agent step.
+var execute = run_cell; // Retain the REPL's raw execution capability.
+var cell_execution = { scope: new (require("node:async_hooks").AsyncLocalStorage)(), active: undefined };
+var active_cell = new (require("node:async_hooks").AsyncLocalStorage)();
+
+var resolve_cell_timeout = value => {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    throw new TypeError("Cell timeout must be a finite positive number of seconds");
+  }
+  return value;
+};
+
+/** Execute and record code in the persistent REPL with output capture and timeout handling. */
+var run_cell = async function run_cell(code, { call_id = null, timeout = null, signal = null } = {}) {
+  if (typeof code !== "string" || !code.trim()) throw new TypeError("code must be a non-empty string");
+  const seconds = resolve_cell_timeout(timeout ?? cell_timeout);
+  signal?.throwIfAborted();
+
+  const previous = cell_execution.active;
+  if (previous !== cell_execution.scope.getStore()) {
+    throw new Error("Concurrent cells are not supported; await run_cell directly");
+  }
+  const owner = {};
+  cell_execution.active = owner;
+
+  try {
+    return await cell_execution.scope.run(owner, async () => {
+      const parent = active_cell.getStore();
+      parent?.signal.throwIfAborted();
+      const parent_cell_id = parent?.cell_id ?? null;
+      const cell_id = session.append("cell_start", { code, call_id, timeout: seconds, parent_cell_id });
+
+      const started = performance.now();
+      const timeout_error = () => Object.assign(
+        new Error(`Cell ${cell_id} exceeded its ${seconds}s execution timeout; partial effects remain. Inspect before retrying.`),
+        { name: "TimeoutError" },
+      );
+      const controller = new AbortController();
+      const frame = {
+        cell_id,
+        output: "",
+        signal: AbortSignal.any([controller.signal, parent?.signal, signal].filter(Boolean)),
+      };
+      const timer = setTimeout(() => controller.abort(timeout_error()), Math.min(seconds * 1000, 2147483647));
+
+      let status = "completed";
+      let error = null;
+      let elapsed_seconds;
+      const { stdout, stderr } = process;
+      const out_write = stdout.write;
+      const err_write = stderr.write;
+      stdout.write = stderr.write = (chunk, encoding, cb) => {
+        frame.output += Buffer.isBuffer(chunk)
+          ? chunk.toString(typeof encoding === "string" ? encoding : "utf8")
+          : String(chunk);
+        const done = typeof encoding === "function" ? encoding : cb;
+        if (done) queueMicrotask(done);
+        return true;
+      };
+
+      try {
+        await active_cell.run(frame, () => execute(code));
+        frame.signal.throwIfAborted();
+        if (performance.now() - started >= seconds * 1000) throw timeout_error();
+      } catch (exc) {
+        const failure = frame.signal.aborted ? frame.signal.reason : exc;
+        const outer_aborted = Boolean(parent?.signal.aborted || signal?.aborted);
+        status = outer_aborted ? "interrupted" : "error";
+        error = failure?.stack ?? String(failure);
+        if (outer_aborted) throw failure;
+      } finally {
+        clearTimeout(timer);
+        stdout.write = out_write;
+        stderr.write = err_write;
+        elapsed_seconds = (performance.now() - started) / 1000;
+        session.append("cell_end", { cell_id, output: frame.output, error, status, elapsed_seconds });
+      }
+
+      return { cell_id, parent_cell_id, call_id, code, output: frame.output, error, status, timeout_seconds: seconds, elapsed_seconds };
+    });
+  } finally {
+    cell_execution.active = previous;
+  }
+};
+
+
+// Model access: official OpenAI SDK with session-aware recording.
+var client = null;
+var http_dispatcher = null;
+
+/** Send a Responses API request using current defaults; explicit options override them. */
+var request_model = async function request_model(input, options = {}) {
+  const { setTimeout: wait_timer } = require("node:timers/promises");
+  const timeout_ms = resolve_cell_timeout(request_timeout) * 1000;
+  if (!client) {
+    const OpenAI = require("openai").default;
+    const { fetch: undici_fetch, EnvHttpProxyAgent } = require("undici");
+    // Disable undici's 300s headers/body timeouts so long-reasoning calls are bounded by request_timeout.
+    http_dispatcher = new EnvHttpProxyAgent({ headersTimeout: 0, bodyTimeout: 0 });
+    client = new OpenAI({
+      apiKey: process.env.OPENAI_API_KEY,
+      baseURL: process.env.OPENAI_BASE_URL || undefined,
+      timeout: timeout_ms,
+      maxRetries: api_retries,
+      fetch: undici_fetch,
+      fetchOptions: { dispatcher: http_dispatcher },
+    });
+  }
+
+  const settings = {
+    parallel_tool_calls: false,
+    store: false,
+    prompt_cache_key: session.records[0].session_id,
+    ...model_options,
+    instructions: compose_instructions(),
+    tools: [cell_tool],
+    ...options,
+    input,
+  };
+
+  for (let retry = 0; ; retry++) {
+    const outer = active_cell.getStore()?.signal;
+    try {
+      return await client.responses.create(settings, { timeout: timeout_ms, maxRetries: api_retries, signal: outer });
+    } catch (error) {
+      const retryable = error?.status === 499 || error?.status_code === 499 || error?.name === "SyntaxError";
+      if (!retryable || retry >= api_retries || outer?.aborted) throw error;
+      const raw = error?.headers?.get?.("retry-after") ?? error?.headers?.["retry-after"];
+      const retry_after = raw != null ? Number(raw) : NaN;
+      const delay = Number.isFinite(retry_after) && retry_after > 0 && retry_after <= 60
+        ? retry_after * 1000
+        : Math.min(16000, 500 * (2 ** retry));
+      await wait_timer(delay, undefined, outer ? { signal: outer } : undefined);
+    }
+  }
+};
+
+/** Record one logical model request and its outcome in `session`. */
+var recorded_request = async function recorded_request(items, { attempt = 1 } = {}) {
+  const requested_model = model_options.model;
+  const raw_reasoning = model_options.reasoning ?? null;
+  const reasoning = raw_reasoning && typeof raw_reasoning === "object" ? { ...raw_reasoning } : raw_reasoning;
+  const request_id = session.append("model_request", {
+    model: requested_model,
+    reasoning,
+    max_output_tokens: model_options.max_output_tokens ?? null,
+    parallel_tool_calls: false,
+    input_items: items.length,
+    attempt,
+  });
+
+  let response;
+  try {
+    response = await request_model(items, { parallel_tool_calls: false });
+  } catch (error) {
+    const interrupted = error?.name === "AbortError" || Boolean(active_cell.getStore()?.signal?.aborted);
+    session.append("model_request_error", {
+      request_id,
+      status: interrupted ? "interrupted" : "error",
+      error: error?.stack ?? String(error),
+    });
+    throw error;
+  }
+
+  const status = response.status ?? (response.error ? "failed" : "completed");
+  const output = Array.isArray(response.output) ? response.output : [];
+  const response_id = session.append("model_response", {
+    request_id,
+    response_id: response.id ?? null,
+    model: requested_model,
+    response_model: response.model ?? null,
+    reasoning,
+    status,
+    output,
+    usage: response.usage ?? null,
+    error: response.error ?? null,
+    incomplete_details: response.incomplete_details ?? null,
+    accepted: status === "completed",
+  });
+  return { response, response_id };
+};
+
+
+// Context: bounded model-input view over the session log, with explicit reset boundaries.
+/** Character-count token heuristic (chars/4) plus fixed image estimate; excludes encrypted reasoning payloads. */
+var estimate_tokens = value => {
+  let image_tokens = 0;
+  const text = JSON.stringify(value, (key, val) => {
+    if (key === "encrypted_content") return undefined;
+    if (val?.type === "input_image") {
+      image_tokens += 1200;
+      const { image_url, ...rest } = val;
+      return rest;
+    }
+    return val;
+  }) ?? "";
+  return Math.ceil(text.length / 4) + image_tokens;
+};
+
+/** Read-only input view bound to one Session, with explicit handoff reset. */
+var Context = class Context {
+  constructor(log) {
+    this.log = log;
+    this.max_output_chars = 50_000;  // Same view limit as Pi Bench REPL runtimes (MAX_VIEW_CHARS).
+  }
+
+  build() {
+    const boundary = this.log.records.findLast(r => r.type === "context_reset");
+    const items = [];
+    if (this.log.resumed) {
+      items.push({ role: "developer", content: "This process restored records only; prior live variables are unavailable." });
+    }
+    if (boundary) {
+      const note = boundary.handoff
+        || `Fresh context, not a new task. Recover intent and progress from context.log.records.slice(0, ${boundary.id}) and live REPL state before acting.`;
+      items.push({ role: "developer", content: `Continuation context; verify against records:\n${note}` });
+    }
+    return [...items, ...project_messages(this.log, boundary?.first_kept ?? 0, { max_output_chars: this.max_output_chars })];
+  }
+
+  reset(handoff = null, { cause_id = null } = {}) {
+    if (handoff !== null && typeof handoff !== "string") throw new TypeError("handoff must be text or null");
+    const pending = [...pending_calls(this.log, { recovery: false }).values()];
+    const first_kept = pending.length ? Math.min(...pending.map(p => p.response_id)) : this.log.records.length;
+    return this.log.append("context_reset", {
+      handoff,
+      first_kept,
+      parent_cell_id: active_cell.getStore()?.cell_id ?? null,
+      cause_id,
+    });
+  }
+
+  estimate(items = null) {
+    items ??= this.build();
+    const last_reset = this.log.records.findLast(r => r.type === "context_reset");
+    const last_resp = this.log.records.findLast(
+      r => !r.recovery && r.type === "model_response" && r.usage && typeof r.usage === "object",
+    );
+    if (last_resp && (!last_reset || last_resp.id > last_reset.id)) {
+      const input_tokens = last_resp.usage.input_tokens;
+      if (is_nonneg_number(input_tokens)) {
+        const raw_output = is_accepted_response(last_resp) ? last_resp.usage.output_tokens : 0;
+        const output_tokens = is_nonneg_number(raw_output) ? raw_output : 0;
+        const added = project_messages(this.log, last_resp.id + 1, { max_output_chars: this.max_output_chars });
+        return input_tokens + output_tokens + (added.length ? estimate_tokens(added) : 0);
+      }
+    }
+    return estimate_tokens([compose_instructions(), cell_tool, items]);
+  }
+};
+
+
+// Agent loop: single step, normal budget loop, and simple independent recovery.
+var is_fatal_error = error =>
+  error?.name === "AbortError"
+  || Boolean(active_cell.getStore()?.signal?.aborted)
+  || [401, 403, 404].includes(error?.status ?? error?.status_code);
+
+/** Run one model step: execute returned run_cell calls or finish on a nonblank reply. */
+var agent_step = async function agent_step(items) {
+  let response_id = null;
+  try {
+    let calls = [];
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let response;
+      ({ response, response_id } = await recorded_request(items, { attempt: attempt + 1 }));
+      const status = response.status ?? (response.error ? "failed" : "completed");
+      const output = Array.isArray(response.output) ? response.output : [];
+
+      let code = null;
+      let reason = null;
+      let retry_reason = status;
+      let retryable = false;
+
+      if (status === "completed") {
+        let refused = false;
+        let has_reply = false;
+        for (const item of output) {
+          if (item.type !== "message") continue;
+          for (const part of item.content ?? []) {
+            if (part.type === "output_text") {
+              console_write(`${part.text}\n`);
+              has_reply = has_reply || Boolean(part.text.trim());
+            } else if (part.type === "refusal") {
+              console_write(`${part.refusal}\n`);
+              refused = true;
+            }
+          }
+        }
+        if (refused) return "refused";
+        calls = output.filter(item => item.type === "function_call");
+        if (calls.length) break;
+        if (has_reply) return "completed";
+        const reminder = {
+          role: "developer",
+          content: "No tool call or nonblank reply was returned. Continue through run_cell, or return a final reply without tool calls when done.",
+        };
+        items = [...items, ...session.records[response_id].output, reminder];
+        reason = "No tool call or nonblank reply";
+        retry_reason = "no_tool_calls";
+        retryable = true;
+      } else {
+        code = response.error?.code ?? null;
+        reason = response.error?.message ?? response.incomplete_details?.reason ?? null;
+        retryable = status === "incomplete" || (
+          status === "failed"
+          && [null, "server_error", "rate_limit_exceeded", "timeout", "request_timeout", "overloaded"].includes(code)
+        );
+      }
+
+      if (!retryable || attempt === 2) {
+        throw new Error(`Model response ${status} (${code ?? "unspecified"}): ${reason ?? "No details"}`);
+      }
+      const delay = status === "failed" ? 2 ** attempt : 0;
+      session.append("model_retry", {
+        response_id: response.id ?? null,
+        attempt: attempt + 2,
+        reason: retry_reason,
+        error_code: code,
+        delay_seconds: delay,
+      });
+      if (delay) {
+        const { setTimeout: wait_timer } = require("node:timers/promises");
+        const signal = active_cell.getStore()?.signal;
+        await wait_timer(delay * 1000, undefined, signal ? { signal } : undefined);
+      }
+    }
+
+    for (const call of calls) {
+      let code, timeout;
+      try {
+        if (call.name !== "run_cell") throw new Error(`Unknown tool: ${call.name}`);
+        const args = JSON.parse(call.arguments);
+        if (!args || typeof args !== "object" || Array.isArray(args) || Object.keys(args).some(k => k !== "code" && k !== "timeout")) {
+          throw new Error("arguments must be an object with code and optional timeout");
+        }
+        if (typeof args.code !== "string" || !args.code.trim()) throw new Error("code must be a non-empty string");
+        code = args.code;
+        timeout = resolve_cell_timeout(args.timeout ?? cell_timeout);
+      } catch (error) {
+        session.append("tool_error", { call_id: call.call_id, response_id, error: error?.message ?? String(error) });
+        continue;
+      }
+      await run_cell(code, { timeout, call_id: call.call_id });
+    }
+    return "continue";
+  } finally {
+    if (response_id !== null) repair_pending(session, response_id);
+  }
+};
+
+/** Normal work loop: check context budget, warn near limit, and advance one step at a time. */
 var agent_loop = async function agent_loop() {
   while (true) {
-    if (context.log !== undefined && context.log !== session) context = new Context(session);
     const items = context.build();
     const tokens = context.estimate(items);
-    const budget = context_window - model_options.max_output_tokens;
-    if (!Number.isFinite(budget) || budget <= 0 || tokens > budget) throw new Error("Context exceeds the input budget. Start fresh context with context.reset(handoff) before continuing work.");
-    if (tokens >= budget * 0.8) {
-      const warning = { role: "developer", content: "Context is near its input budget. Write a concise handoff and call context.reset(handoff) when appropriate; no automatic summary is generated." };
-      if (tokens + estimate_tokens([warning]) > budget) throw new Error("Context including guidance exceeds the input budget");
+    if (
+      !is_nonneg_number(context_window)
+      || !is_nonneg_number(context_reserve_tokens)
+      || context_window <= 0
+      || context_reserve_tokens <= 0
+      || context_reserve_tokens >= context_window
+      || tokens > context_window
+    ) {
+      throw new Error("Context exceeds the input budget. Start fresh context with context.reset(handoff) before continuing work.");
+    }
+
+    if (tokens > context_window - context_reserve_tokens) {
+      const warning = {
+        role: "developer",
+        content: "Context is near its input budget. Write a concise handoff and call context.reset(handoff) when appropriate; no automatic summary is generated.",
+      };
+      if (tokens + estimate_tokens([warning]) > context_window) {
+        throw new Error("Context including guidance exceeds the input budget");
+      }
       items.push(warning);
     }
-    if (await agent_step(items) !== "continue") return;
+
+    if ((await agent_step(items)) !== "continue") return;
   }
 };
 
-// Recovery: independent context, shared agent step, and a local fallback.
-/** Repair independently; reset normal context on failure. Returns "completed" or "failed" (after the
- * fresh-context fallback). Cancellation and fallback failures propagate. */
+/** Repair the agent in a fresh recovery context; fall back to context reset if recovery fails. */
 var recover = async function recover(reason) {
-  const log = session;
-  const start = log.records.length;
-  const note = `Recovery mode. Full failure: session.records[${start}].reason. Reason (may be truncated): ${reason.slice(-1000)}\n`
+  in_recovery = true;
+  const start = session.records.length;
+  const note =
+    `Recovery mode. Full failure: session.records[${start}].reason. `
+    + `Reason (may be truncated): ${String(reason).slice(-1000)}\n`
     + `You share the same live REPL and session. Original task and progress are in session.records.slice(0, ${start}). `
-    + "Read history in small chunks and inspect current state before acting. Repair or roll back the fault; keep the core capabilities unchanged. "
-    + "Do not replay completed effects or execute the original task here. Do not invoke the work loop during repair. "
-    + "The main context is paused, not reset. Change it or leave continuation information only as needed for the repair. "
-    + "Verify what you can, then return a reply without tool calls when ready to resume. The agent will try the repaired work loop next.";
-  log.append("mode", { name: "recovery", reason, content: note });
-  const status = await operation.run({ log, mode: "recovery", mode_id: start }, async () => {
-    let status = "failed";
-    try {
-      let recovery_error = null;
-      try {
-        do {
-          status = "failed";
-          status = await agent_step([...project_messages(log, start + 1, { mode: "recovery" }), { role: "developer", content: note }]);
-        } while (status === "continue");
-      } catch (error) {
-        if (error?.name === "AbortError" || error instanceof RecordingError || error instanceof ModelStopError || error instanceof CellTimeoutError || cell_signal()?.aborted) throw error;
-        recovery_error = error?.stack ?? String(error);
-      }
-      if (status !== "completed") {
-        const failure = log.append("recovery_error", {
-          recovery: start, reason, recovery_error: recovery_error ?? "Recovery did not complete.",
-        });
-        // Rebuild rather than call a possibly damaged Context instance.
-        context = new Context(session);
-        context.reset(`Recovery failed; use this fresh context to repair and continue the original task. `
-          + `Failure details: origin session ${log.records[0].session_id} (path ${log.path}), record ${failure}. `
-          + `Prior task and progress precede record ${start} in that session. `
-          + "The REPL and external effects are unchanged. Inspect history and live state before acting; "
-          + "do not repeat completed effects. Repair what is needed, then continue the user's task.", { cause_id: session === log ? failure : null });
-      }
-    } finally {
-      if (!log.broken) log.append("mode", { name: "normal", recovery: start, status });
-    }
-    return status;
-  });
-  if (context.log !== undefined && context.log !== session) context = new Context(session);
-  return status;
-};
-
-// Local tools: ordinary callables for cell code, separate from execution/recording policy.
-// Built-in helpers live here; the catalog can also describe functions defined in cells or loaded files.
-/** Current cell AbortSignal, or undefined outside a cell. Pass to abortable I/O; no side effects. */
-var cell_signal = () => active_cell.getStore()?.signal;
-/** Await milliseconds and return value; options follow timers/promises.
- * The cell signal is combined with options.signal. Abort rejects; no detached work is started. */
-var sleep = ((timer) => (milliseconds, value, options = {}) => timer(milliseconds, value,
-  { ...options, signal: options.signal && cell_signal() ? AbortSignal.any([options.signal, cell_signal()]) : options.signal ?? cell_signal() }))(wait_timer);
-
-// Interaction is agent-owned. Create the iterator before any await so piped lines are retained.
-var console_write = process.stdout.write.bind(process.stdout);
-/** Format values with util.format and append a newline for the user, outside model capture.
- * Records rendered text in the active cell's session (or current session outside cells).
- * Returns stdout.write's boolean; recording/write errors propagate. Use before input() for
- * questions; console.log separately if the model also needs the value. */
-var display = (...values) => {
-  const active = active_cell.getStore();
-  const log = active?.log ?? session;
-  const text = format(...values) + "\n";
-  log.append("display", { cell_id: active?.cell_id ?? null, text });
-  return console_write(text);
-};
-/** Add an image (file path, Buffer/Uint8Array, or data/HTTP(S) URL) to the session for visual inspection.
- * Optional text labels the image; optional detail is "low", "high", "auto", or "original". Returns the record ID. */
-var view_image = function view_image(image, text = null, { detail = null } = {}) {
-  if (detail !== null && !["low", "high", "auto", "original"].includes(detail)) {
-    throw new RangeError("detail must be 'low', 'high', 'auto', 'original', or null");
-  }
-  if (text !== null && typeof text !== "string") throw new TypeError("text must be a string or null");
-  let url = null, raw = null, mime = "image/png";
-  const url_object = image instanceof URL;
-  if (typeof image === "string" && /^(data:image\/|https?:\/\/)/.test(image)
-      || url_object && (image.href.startsWith("data:image/") || ["http:", "https:"].includes(image.protocol))) {
-    url = String(image);
-  } else if (typeof image === "string") {
-    raw = fs.readFileSync(image);
-  } else if (Buffer.isBuffer(image) || image instanceof Uint8Array) {
-    raw = Buffer.from(image);
-  } else {
-    throw new TypeError("image must be a path, Buffer/Uint8Array, or image URL");
-  }
-  if (raw !== null) {
-    if (!raw.length) throw new RangeError("image data must not be empty");
-    if (raw[0] === 0x89 && raw[1] === 0x50 && raw[2] === 0x4e && raw[3] === 0x47) mime = "image/png";
-    else if (raw[0] === 0xff && raw[1] === 0xd8 && raw[2] === 0xff) mime = "image/jpeg";
-    else if (raw.subarray(0, 4).toString("ascii") === "GIF8") mime = "image/gif";
-    else if (raw.subarray(0, 4).toString("ascii") === "RIFF" && raw.subarray(8, 12).toString("ascii") === "WEBP") mime = "image/webp";
-    else throw new TypeError("Image data must be PNG, JPEG, GIF or WebP");
-    url = `data:${mime};base64,${raw.toString("base64")}`;
-  }
-  if (url.startsWith("data:image/") && url.length > 20971520) {
-    throw new RangeError("Image data URL exceeds the 20971520-character interface limit");
-  }
-  const item = detail ? { type: "input_image", image_url: url, detail } : { type: "input_image", image_url: url };
-  const content = text ? [{ type: "input_text", text }, item] : [item];
-  const log = active_cell.getStore()?.log ?? operation.getStore()?.log ?? session;
-  return log.append("message", { message: { role: "user", content }, ...record_origin(log) });
-};
-var reader = null, input_lines = null;
-/** Read one user line asynchronously; returns null at EOF. Present questions with display first. */
-var input = async function input(prompt = "") {
-  if (!reader) {
-    reader = createInterface({ input: process.stdin, output: process.stdout, terminal: Boolean(process.stdin.isTTY), crlfDelay: Infinity });
-    input_lines = reader[Symbol.asyncIterator]();
-  }
-  if (prompt) console_write(prompt);
-  const line = await input_lines.next();
-  return line.done ? null : line.value;
-};
-
-// Plain name-to-purpose index, maintained by the agent under the prompt's tool usage policy.
-// Detailed parameters, effects and cancellation limits belong beside each callable.
-var tool_catalog = {
-  view_image: "Add an image (path, Buffer/Uint8Array, or image URL) to the session for visual inspection.",
-  display: "Present values to the user and record them separately from model observations.",
-  input: "Read a line asynchronously; returns null at EOF. Present questions with display first.",
-  sleep: "Await a delay in milliseconds with the current cell's cancellation signal.",
-  cell_signal: "Get the current cell's AbortSignal for cooperative cancellation of task I/O.",
-};
-
-// Conversation entry: user input, mode entry and reader lifetime.
-/** Resume normal work after recovery or reset; each new loop failure starts fresh recovery. */
-var run_agent = async function run_agent(user_input = null, { interactive = false } = {}) {
+    + "Live variables and functions survive the mode change; inspect relevant state with console.log as needed. "
+    + "Read history in small chunks and inspect current state before acting. Repair or roll back the fault "
+    + "(or call context.reset(handoff) if context exceeded budget). Do not redo completed task work here "
+    + "or call agent_loop during repair. Return a brief reply without tool calls when ready to resume.";
+  session.append("mode", { name: "recovery", reason, content: note });
   try {
     while (true) {
-      if (user_input === null) user_input = await input("You: ");
+      const items = [{ role: "developer", content: note }, ...project_messages(session, start + 1, { recovery: true })];
+      if ((await agent_step(items)) !== "continue") return "completed";
+    }
+  } catch (error) {
+    if (is_fatal_error(error)) throw error;
+    const failure = session.append("recovery_error", {
+      recovery: start,
+      reason,
+      recovery_error: error?.stack ?? String(error),
+    });
+    context = new Context(session);
+    context.reset(
+      `Recovery failed; use this fresh context to repair and continue the original task. `
+      + `Failure details: session.records[${failure}]. Prior task and progress precede record ${start}. `
+      + "The REPL and external effects are unchanged. Inspect history and live state before acting; do not repeat completed effects.",
+      { cause_id: failure },
+    );
+    return "failed";
+  } finally {
+    in_recovery = false;
+  }
+};
+
+
+var console_write = process.stdout.write.bind(process.stdout); // Captured before run_cell redirects stdout.
+
+
+// Conversation entry: user input, recovery retry budget, and reader/client lifetime.
+var run_agent = async function run_agent(user_input = null, { interactive = false } = {}) {
+  let reader = null;
+  let input_lines = null;
+  const read_line = async prompt => {
+    if (!reader) {
+      const { createInterface } = require("node:readline");
+      reader = createInterface({
+        input: process.stdin,
+        output: process.stdout,
+        terminal: Boolean(process.stdin.isTTY),
+        crlfDelay: Infinity,
+      });
+      input_lines = reader[Symbol.asyncIterator]();
+    }
+    if (prompt) console_write(prompt);
+    const line = await input_lines.next();
+    return line.done ? null : line.value;
+  };
+  try {
+    while (true) {
+      if (user_input === null) user_input = await read_line("You: ");
       if (user_input === null) return;
+
       if (user_input.trim()) {
-        session.append("mode", { name: "normal" });
         session.append("message", { message: { role: "user", content: user_input } });
-        try {
-          let failed_repairs = 0;
-          while (true) {
-            try { await agent_loop(); break; }
-            catch (error) {
-              if (error?.name === "AbortError" || error instanceof RecordingError || error instanceof ModelStopError || error instanceof CellTimeoutError || cell_signal()?.aborted) throw error;
-              // Fallback work may re-enter recovery, but two repairs in a row that fell
-              // back end the turn on the next failure instead of cycling.
-              if (failed_repairs >= 2) {
-                session.append("model_stop", { reason: "repeated_recovery_failure", error: error?.stack ?? String(error) });
-                throw new ModelStopError("Work failed again after two failed recoveries", { cause: error });
+        let failed_repairs = 0;
+        while (true) {
+          try {
+            await agent_loop();
+            break;
+          } catch (error) {
+            if (is_fatal_error(error)) {
+              if (interactive && error?.name !== "AbortError" && !active_cell.getStore()?.signal?.aborted) {
+                console_write(`Stopped: ${error.message}\n`);
+                break;
               }
-              failed_repairs = await recover(error?.stack ?? String(error)) === "failed" ? failed_repairs + 1 : 0;
+              throw error;
             }
+            if (failed_repairs >= 2) {
+              session.append("model_stop", { reason: "repeated_recovery_failure", error: error?.stack ?? String(error) });
+              const stop = new Error("Work failed again after two failed recoveries", { cause: error });
+              if (interactive) {
+                console_write(`Stopped: ${stop.message}\n`);
+                break;
+              }
+              throw stop;
+            }
+            const outcome = await recover(error?.stack ?? String(error));
+            failed_repairs = outcome === "failed" ? failed_repairs + 1 : 0;
           }
-        } catch (error) {
-          // Interactive work keeps the live environment and waits for new input.
-          if (!interactive || !(error instanceof ModelStopError)) throw error;
-          console_write(`Stopped: ${error.message}\n`);
         }
       }
+
       if (!interactive) return;
       user_input = null;
     }
   } finally {
     reader?.close();
-    reader = input_lines = null;
+    if (http_dispatcher) {
+      await http_dispatcher.close().catch(() => {});
+      http_dispatcher = null;
+      client = null;
+    }
   }
 };
 
+
 // Initialize agent state once, after all definitions are available.
-var session_path = process.env.FIBONA_SESSION ?? path.join(os.homedir(), ".local/state/fibona/sessions", `${randomUUID()}.jsonl`);
+var session_path = process.env.FIBONA_SESSION ?? require("node:path").join(
+  require("node:os").homedir(),
+  ".local/state/fibona/sessions",
+  `${require("node:crypto").randomUUID()}.jsonl`,
+);
 var session = new Session(session_path);
-var task_state = {};
 var context = new Context(session);
-// Resume records, never old code or external effects. Close children before parents.
+
 for (const cell of session.cells.reverse()) {
-  if (cell.status === "running") session.append("cell_end", { cell_id: cell.cell_id, output: "", status: "interrupted", error: "Process stopped; effects unknown. Inspect before retrying." });
+  if (cell.status === "running") {
+    session.append("cell_end", {
+      cell_id: cell.cell_id,
+      output: "",
+      status: "interrupted",
+      error: "Process stopped; effects unknown. Inspect before retrying.",
+    });
+  }
 }
+
 repair_pending();
 session.append("source", { code: In.at(-1) });
 await run_agent(null, { interactive: true });

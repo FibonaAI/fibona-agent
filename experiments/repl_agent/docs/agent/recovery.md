@@ -16,7 +16,6 @@ An ordinary cell error has a different path: its output and diagnostics become a
 | --- | --- |
 | Work on the user's task | Paused until repair ends |
 | REPL variables, functions and resources | Shared with normal work; repair can inspect and change them |
-| Task notes | Preserved in memory; inspected explicitly as needed |
 | Session | The same history, with recovery entry, actions and outcome recorded |
 | System prompt and model tools | Shared with normal work |
 | Normal Context | Paused; its build, shortening and budget policy are bypassed |

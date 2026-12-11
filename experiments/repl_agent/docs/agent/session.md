@@ -1,6 +1,6 @@
 # Session
 
-Part of the [agent design](README.md). Session preserves evidence independently of what Context selects for the next model request. It is an append-only history, not the mutable task-state container and not a checkpoint of process memory.
+Part of the [agent design](README.md). Session preserves evidence independently of what Context selects for the next model request. It is an append-only history, not live REPL state and not a checkpoint of process memory.
 
 ## Interface and responsibility
 
@@ -22,7 +22,6 @@ The history connects the following kinds of facts:
 | Cell start | Source, parent if any, model-call association if any and selected execution budget |
 | Cell end | Associated start, captured output, error, completed/error/interrupted outcome and measured elapsed execution time when known |
 | Dispatch error | Accepted call that could not start; no fabricated cell execution |
-| User presentation | Rendered display text and originating cell; retained separately from model observations |
 | Mode transition | Normal/recovery entry or exit, recovery identity and useful diagnostics |
 | Context reset | Retained-history boundary, optional handoff and cause |
 | Recovery failure | Repair invocation, original failure and repair failure, usable by fallback |
@@ -41,7 +40,7 @@ Generated history must not claim two terminal outcomes for the same operation, f
 
 Session can keep history in memory or persist it. With persistent storage, a fact enters the in-memory history only after a successful append to storage. Encoding or validation failures before writing reject that append without disabling the session. A failed or uncertain write stops further recording and propagates the failure. Later loading must establish a usable history before normal work resumes.
 
-The persistence encoding is an implementation choice. Loading must validate compatibility, record integrity and associations, rejecting corrupt data without overwriting evidence. Repair only identifiable incomplete trailing writes; do not discard valid records or interior corruption as incomplete writes.
+The persistence encoding is an implementation choice. Loading must validate compatibility and record integrity, rejecting corrupt data without overwriting evidence. Repair only identifiable incomplete trailing writes; do not discard valid records or interior corruption as incomplete writes.
 
 Other formats can use their own recovery mechanism while preserving append-only facts and the no-replay rule. Do not silently migrate old data or reuse a format version with incompatible meaning. Append-only history alone does not guarantee that a write survives power loss.
 

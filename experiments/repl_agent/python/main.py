@@ -17,6 +17,8 @@ async def main():
 
 
 if __name__ == "__main__":
+    script_dir = Path(__file__).resolve().parent
+    sys.path[:] = ["", *(p for p in sys.path if p and Path(p).resolve() != script_dir)]
     try:
         asyncio.run(main())
     except KeyboardInterrupt:

@@ -11,8 +11,7 @@ The [design](README.md) has observable consequences when work succeeds, fails or
 | Await a child, then attempt overlapping competing execution | Sequential nesting works; competition does not execute or disturb capture |
 | Fail parsing or mutate state then throw | Error reaches the right boundary, source is inspectable, partial effects remain, later execution works |
 | Raise `SystemExit` in Python task code, including exit status 0 | Cell returns an ordinary error with traceback, the agent does not exit, and a later cell can continue with retained state |
-| Display inside nested cells and outside cells | Text persists with the correct session/cell ownership, remains visible in the console and trace, and never enters model input |
-| Produce parent/child observations and user display | Nested observations are separate; display bypasses model capture; accepted model text appears once before tools, including the final reply; reasoning and retry attempts are not displayed; trajectories label each output audience |
+| Produce parent/child observations and user-facing model replies | Nested observations are separate; cell output enters model context rather than user prose; accepted model text appears once before tools, including the final reply; reasoning and retry attempts are not shown to the user; trajectories label each output audience |
 | Change a global session binding during a cell/batch | Started operations and accepted calls remain associated with the originating log |
 | Reject an invalid budget; expire a short cell budget | Invalid input has no effects; expiry reports an error with available evidence; later cells remain usable |
 | Expire child versus parent deadline during nesting | Child expiry can be observed; parent expiry reaches its owner; no stale timer affects later work |
@@ -50,9 +49,9 @@ Deadline behavior is limited by platform interruption support. Native code and c
 
 | Scenario | Evidence |
 | --- | --- |
-| Add and replace a local tool, then reset or restart | Real cell callers use the current binding; failed replacement restores the function and catalog entry; reset/recovery preserve the catalog, restart does not install recorded tools; only run_cell remains in API tools |
-| Maintain task notes through reset and recovery | Notes survive in memory, can be revised, and appear in model input only through explicit selection/output |
-| Restart with persisted history | Task notes/live objects are not silently restored; continuation guidance makes the distinction clear |
+| Define and replace a helper function in the REPL, then reset or restart | Real cell callers use the current binding; failed replacement restores the function within the same cell; reset/recovery preserve live definitions, restart does not reinstall recorded helpers; only `run_cell` remains in API tools |
+| Maintain live task variables through reset and recovery | Variables survive in memory, can be revised, and appear in model input only through explicit selection/output |
+| Restart with persisted history | Live objects are not silently restored; continuation guidance makes the distinction clear |
 | Break normal Context or loop | Independent recovery input can inspect the same environment and return to the original turn |
 | Repeat recovery, succeed, fail, or fail fallback | Each recovery starts fresh; success need not reset; ordinary repair failure uses one fallback; fallback failure propagates |
 | Switch session during repair | Diagnostics retain ownership; resumed normal work uses a matching session/Context pair |

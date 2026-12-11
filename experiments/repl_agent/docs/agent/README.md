@@ -6,21 +6,20 @@ The agent is ordinary editable code in the REPL's first cell. It owns what the m
 
 Normal work selects input through Context. Recovery builds independent input from the same Session. Both use the same model access, response handling and recorded executor. Recovery is a mode of this agent, not another process or a second agent implementation.
 
-Keep four roles distinct:
+Keep three roles distinct:
 
 | State | Purpose | Lifetime and visibility |
 | --- | --- | --- |
-| Execution environment | Variables, functions, clients and other resources retained in the REPL | Current process; inspectable from cells |
-| Task state | Editable working notes and retrieval pointers, conventionally `task_state` | Part of live state; not automatically sent to the model or restored on restart |
+| Execution environment | Variables, functions, working notes, clients and other resources retained in the REPL | Current process; inspectable from cells, not automatically sent to the model or restored on restart |
 | Session | Append-only evidence of what was submitted, observed and executed | In memory or persistent storage; complete even after context reset |
 | Context | Selection and presentation of evidence for the next request | Rebuildable view; does not own history or live objects |
 
-Task state begins as an empty ordinary container. The agent decides its organization, updates stale notes, consolidates progress and puts large evidence elsewhere with retrieval pointers. Notes are maintained deliberately rather than generated as automatic summaries or inserted into every prompt. To use it, inspect and explicitly emit relevant selections through cell output. Context reset and recovery preserve it; a new process starts fresh unless the agent deliberately persists and restores selected information.
+No built-in task-state container or local tool registry is pre-populated. The agent can create ordinary variables, notes and helpers in the REPL as needed, update them deliberately and emit relevant selections through cell output. Context reset and recovery preserve live REPL state; a new process starts fresh unless the agent deliberately persists and restores selected information.
 
 ## Startup and interaction
 
 1. Define the complete agent in the persistent namespace; retain raw execution and access to its source.
-2. Establish editable prompt/settings, task state, session, context and user presentation. Validate required configuration and acquire resources as needed.
+2. Establish editable prompt/settings, session, context and user-facing reply output. Validate required configuration and acquire resources as needed.
 3. Repair unfinished historical executions without replaying them, then record this startup's complete agent source.
 4. Read a non-empty user input, record it once and start normal work. Blank input is ignored; later turns share the live environment.
 5. On EOF or an unhandled exit, release agent-owned resources. The launcher closes the REPL after the first cell returns.
@@ -55,7 +54,7 @@ work loop:
 
 Resolve replaceable policies through current live bindings on subsequent invocations. Active calls are not rewritten by rebinding a name. A normal iteration uses a matching session and Context; do not send one log's projected calls while recording results in another.
 
-Accepted model reply text stays in history and is shown to the user once before executing tools. Code uses `display` for user-facing content produced during cell execution. Normal completion requires a complete accepted response with nonblank ordinary reply text and no tool calls. The response is recorded and displayed; the REPL remains alive. This ends the current invocation, not a proof that the task is correct. Empty and reasoning-only output do not finish the turn. An ordinary cell error, including task code `SystemExit` in Python, is an observation for the next model step, not itself a reason to enter recovery.
+Accepted model reply text stays in history and is shown to the user once before executing tools. Cell output (`print` / `console.log`) is captured as model observations rather than user-facing prose. Normal completion requires a complete accepted response with nonblank ordinary reply text and no tool calls. The response is recorded and displayed; the REPL remains alive. This ends the current invocation, not a proof that the task is correct. Empty and reasoning-only output do not finish the turn. An ordinary cell error, including task code `SystemExit` in Python, is an observation for the next model step, not itself a reason to enter recovery.
 
 ## Shared model step
 
@@ -75,7 +74,7 @@ Retry policy balances a chance to recover from transient failure against the cos
 
 ## Recovery mode
 
-An ordinary failure escaping the normal work loop pauses the task and starts recovery. Recovery uses fresh input built independently of normal Context, while sharing the same REPL, task notes, history, prompt and execution capabilities.
+An ordinary failure escaping the normal work loop pauses the task and starts recovery. Recovery uses fresh input built independently of normal Context, while sharing the same REPL, live state, history, prompt and execution capabilities.
 
 Repair aims to make normal work usable again. When it returns, the agent resumes the same user turn. If repair fails ordinarily, it creates a fresh Context with a diagnostic handoff; cancellation and failed fallback propagate.
 
@@ -99,19 +98,15 @@ Rollback must not require another model request or the broken capability. Saved 
 
 Changes to shared bindings can affect dependencies of foundational capabilities. Implementations should limit damage from incidental name reuse while keeping policy editable; retained references do not freeze mutable state.
 
-The prompt should encourage bounded investigations that resolve a specific unknown, checks against the actual deliverable and constraints, preservation of useful progress and explicit uncertainty. Mechanisms belong in code; durable guidance belongs in prompt sections; changing task progress belongs in task state and evidence.
+The prompt should encourage bounded investigations that resolve a specific unknown, checks against the actual deliverable and constraints, preservation of useful progress and explicit uncertainty. Mechanisms belong in code; durable guidance belongs in prompt sections; changing task progress belongs in REPL state and evidence.
 
-## Local tools
+## Local helpers
 
-Prompt guidance points to the catalog and describes general usage policy; concrete tool names, signatures and behavior live in the catalog and callable documentation. The sole model entry `run_cell` and shared environment semantics remain part of prompt guidance.
+Only code execution (`run_cell`) is exposed as a model tool. The agent starts without a pre-populated local tool catalog or built-in task helpers; cell code can use standard language libraries directly and define reusable helpers in the REPL as needed.
 
-`tool_catalog` is a plain name-to-purpose mapping. The agent uses it to discover tools, then independently inspects or searches their source, edits them and calls the current functions through `run_cell`. Functions may be defined in cells or explicitly loaded from files; no registration API or required source location is involved. Parameters, results, effects and limits belong in the callable's docstring or source comments. The catalog stores neither function references nor validation state, and is not automatically included in model requests.
+Reusable functions defined in cells or loaded from files follow the same self-modification discipline as agent code: test before relying on them, preserve working definitions before replacement, check real callers and roll back within the same cell if verification fails. Return values enter model context only when explicitly printed/logged.
 
-Tool usage policy belongs in the prompt and guides the agent's work: verify reusable tools before listing them; save a working definition and catalog entry before replacement; check real callers and roll back both if verification fails; check callers and update the index when removing tools. The agent carries out these practices with ordinary code editing and execution. The catalog itself does not enforce them. One-off code does not need an entry.
-
-Available tools may differ by implementation. Only code execution is exposed as a model tool; tool results require an explicit choice of output channel.
-
-Tools and catalog edits survive context reset and recovery in the current process. Restart restores evidence, not new definitions or entries. Reuse across processes requires explicit source saving and loading; session history is never automatically replayed as installation.
+Live definitions survive context reset and recovery in the current process. Restart restores evidence, not in-memory definitions. Reuse across processes requires explicit source saving and loading; session history is never automatically replayed as installation.
 
 ## Components
 

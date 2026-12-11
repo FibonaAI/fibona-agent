@@ -52,6 +52,6 @@ Shared execution also means shared failure. Blocking or terminating the process 
 
 ## Two levels of design
 
-[REPL design](repl.md) describes persistent bindings, nested execution, errors and cleanup. [Agent design](agent/README.md) describes what runs on that foundation: model access, task state, Session, Context, work, recovery and self-modification.
+[REPL design](repl.md) describes persistent bindings, nested execution, errors and cleanup. [Agent design](agent/README.md) describes what runs on that foundation: model access, Session, Context, work, recovery and self-modification.
 
 Different language versions provide the same relationship between these two parts through their own execution facilities.

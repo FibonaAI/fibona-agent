@@ -35,7 +35,7 @@ Keep each language implementation in its own directory, with `main.*`, `repl.*`,
 | Step | Deliverable and evidence |
 | --- | --- |
 | REPL and minimal launcher | First-cell agent execution, persistent bindings, nesting, error propagation and cleanup |
-| Complete agent and recorded execution | Inspectable source, task state, correct cell associations, separate output audiences, deadlines and stable session ownership |
+| Complete agent and recorded execution | Inspectable source, correct cell associations, distinct model/user output channels, deadlines and stable session ownership |
 | Session and projection | Append-only persistence, derived results, restart repair without replay |
 | Context and model steps | Explicit input, complete batch pairing, budget policy and safe response retries |
 | Work, recovery and self-modification | Independent recovery input, owned fallback and replacement through actual callers |
@@ -61,7 +61,7 @@ Use temporary sessions and deterministic responses or local transport servers fo
 
 ## Current implementation gaps
 
-Node cell deadlines are cooperative: `sleep` and model requests use the active abort signal; task I/O must use `cell_signal()` explicitly. Blocking code and non-cooperative promises cannot be forcibly stopped in the shared REPL. The executor retains ownership and capture until evaluation actually unwinds; it never races a deadline against code that would continue in the background. See the [Node implementation notes](node/README.md) for the platform boundary.
+Node cell deadlines are cooperative: model requests and agent retry delays observe the active abort signal (`active_cell.getStore()?.signal`); task I/O must read and pass that signal explicitly. Blocking code and non-cooperative promises cannot be forcibly stopped in the shared REPL. The executor retains ownership and capture until evaluation actually unwinds; it never races a deadline against code that would continue in the background. See the [Node implementation notes](node/README.md) for the platform boundary.
 
 ## Interpreting and checking the design
 

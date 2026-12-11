@@ -9,7 +9,6 @@ Part of the [agent design](README.md). Raw model access, recorded requests and r
 | Raw model request | Explicit ordered input and optional settings | Complete/incomplete/failed response, or a request error; no automatic recording or dispatch |
 | Recorded request | Explicit input | Request and outcome associated with the starting session |
 | Recorded cell execution (`run_cell`) | Source, optional execution budget and optional model-call association | Captured observations and execution outcome; interruption and recording failures retain their control meaning |
-| Presentation (`display`) | Values for the user | Visible output separate from model observations |
 
 Model settings and tool definitions remain editable. Read current settings for each request; later edits affect subsequent requests. The recorded diagnostics must describe the request actually sent rather than settings changed during its wait.
 
@@ -98,11 +97,8 @@ Cleanup must not turn interruption into success or hide that recording failed. P
 | Channel | History/context | Audience |
 | --- | --- | --- |
 | Explicit cell output and captured errors | Full evidence retained; projected view may be shortened | Model |
-| `display` | Rendered text retained with its originating cell; not projected into model input | User |
-| Model reply text | Preserved in response history and context; accepted complete replies are displayed once before tool execution | User |
+| Model reply text | Preserved in response history and context; accepted complete replies are shown once before tool execution | User |
 
-Ordinary reply text (including refusals) is user-facing, even when the same response contains tools. Reasoning and incomplete/failed response text remain diagnostic evidence, not user presentation. Presentation bypasses cell capture, including nested model steps. Trajectories distinguish model replies, in-cell user display and model-facing execution feedback; they do not promote captured output into assistant prose.
-
-Retain user presentation independently of capture. If both audiences need a value, explicitly write to both. Each display records the rendered text and originating cell in that cell’s session, or the current session with no cell association when called outside a cell. This evidence is independent of model-facing output; recording it must not add a tool reply or model input. Historical sessions without these records cannot reconstruct displayed values from source alone. The prompt must explain how to present questions, progress and final answers.
+Ordinary reply text (including refusals) is user-facing, even when the same response contains tools. Reasoning and incomplete/failed response text remain diagnostic evidence, not user presentation. User-facing replies are emitted outside cell capture, including during nested model steps. Trajectories distinguish model replies and model-facing execution feedback (as well as any historical `display` records if present); they do not promote captured cell output into assistant prose.
 
 Process-stream capture cannot isolate unrelated background writers; those writes may appear among a cell's observations. Fact relationships and projection belong to [Session](session.md).

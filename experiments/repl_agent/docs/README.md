@@ -14,22 +14,21 @@ The system has two main parts. The **REPL** keeps an execution environment alive
 
 The complete agent is evaluated in the first cell. Later task cells live in the same namespace and process. This makes the agent's behavior accessible through the same code-execution capability it uses for ordinary work. The REPL supplies continuity of execution; the policies governing that execution live in the agent.
 
-## Four views of ongoing work
+## Three views of ongoing work
 
 | Concept | What it represents |
 | --- | --- |
-| Execution environment | Variables, functions and resources retained in the REPL for subsequent code to use |
-| Task state | Editable notes about the goal, progress, open questions and where to find supporting information |
+| Execution environment | Variables, functions, task notes and resources retained in the REPL for subsequent code to use |
 | Session | The accumulated record of inputs, model responses, executed source and observations |
 | Context | The selected information presented to the model for its next decision |
 
-These roles have different lifetimes. A context reset changes what the model sees without erasing history or live objects. Task notes can be revised while historical facts remain intact. A process restart can recover persisted evidence, but does not reconstruct the old live environment automatically.
+These roles have different lifetimes. A context reset changes what the model sees without erasing history or live objects. Variables and working helpers in the REPL can be revised while historical facts remain intact. A process restart can recover persisted evidence, but does not reconstruct the old live environment automatically.
 
-The model sees selected information, not the entire REPL. Task state and other objects become visible through deliberate inspection and output. The agent can therefore keep substantial working material outside its immediate context and retrieve what matters for the next step.
+The model sees selected information, not the entire REPL. Live objects become visible through deliberate inspection and output. The agent can therefore keep substantial working material outside its immediate context and retrieve what matters for the next step.
 
 ## Work, repair and change
 
-Normal work follows a repeated cycle: select context, request a model decision, execute complete tool calls, record observations and consider the next step. Code execution is the model's single tool; other capabilities are available within that code. Observations returned to the model and messages displayed to the user serve different purposes and use separate channels.
+Normal work follows a repeated cycle: select context, request a model decision, execute complete tool calls, record observations and consider the next step. Code execution is the model's single tool; other capabilities are available within that code. Observations returned to the model (`print` / `console.log`) and accepted assistant replies shown to the user serve different purposes.
 
 When the work loop fails, recovery pauses it and approaches the fault with fresh input. Recovery shares the live environment and evidence, so it can inspect and repair the same state. It then returns to the original task. Repair does not erase earlier effects or prove that the next attempt will succeed.
 
