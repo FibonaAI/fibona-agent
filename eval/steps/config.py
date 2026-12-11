@@ -20,6 +20,7 @@ class ModelSettings(BaseModel):
     max_output_tokens: PositiveInt | None = None
     api_retries: NonNegativeInt | None = None
     context_tokens: PositiveInt | None = None
+    context_reserve_tokens: PositiveInt | None = None
     extra_body: dict[str, JsonValue] | None = None
 
     @model_validator(mode="after")
@@ -27,6 +28,9 @@ class ModelSettings(BaseModel):
         if self.context_tokens is not None and self.max_output_tokens is not None:
             if self.max_output_tokens >= self.context_tokens:
                 raise ValueError("max_output_tokens must be smaller than context_tokens")
+        if self.context_tokens is not None and self.context_reserve_tokens is not None:
+            if self.context_reserve_tokens >= self.context_tokens:
+                raise ValueError("context_reserve_tokens must be smaller than context_tokens")
         return self
 
     def environment(self, model: str, base_url: str | None = None) -> dict[str, str]:

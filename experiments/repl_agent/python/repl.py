@@ -14,7 +14,8 @@ class REPL:
         config.HistoryAccessor.enabled = False
         self.shell = InteractiveShell(config=config)
         self.shell.ast_node_interactivity = "none"
-        self.shell._showtraceback = lambda *args, **kwargs: None
+        self.shell.showtraceback = lambda *args, **kwargs: None
+        self.shell.showsyntaxerror = lambda *args, **kwargs: None
         self.owner = None
         self.bind(run_cell=self.execute)
 

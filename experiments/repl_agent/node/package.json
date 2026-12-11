@@ -2,8 +2,14 @@
   "name": "repl-agent",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=24" },
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
     "start": "node main.js"
+  },
+  "dependencies": {
+    "openai": "^7.62.0",
+    "undici": "^8.13.1"
   }
 }

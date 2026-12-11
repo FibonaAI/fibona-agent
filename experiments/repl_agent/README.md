@@ -18,9 +18,9 @@ The REPL keeps code and objects alive between cells. The agent owns model access
 
 Session history preserves what happened; context selects what the model sees next. Starting fresh context leaves history and live objects available. If the work loop fails, recovery can inspect and repair the shared environment before work resumes. Recovery needs usable execution, model access and storage; it cannot revive a terminated process.
 
-Output has two audiences. `print` in Python and `console.log` in Node provide recorded observations to the model. `display` presents progress, questions and answers to the user without automatically adding the rendered values to model context. Accepted model reply text is automatically shown to the user and retained in history; `display` is for user-facing content produced inside a cell.
+Output has two audiences. `print` in Python and `console.log` in Node provide recorded observations to the model. Accepted model reply text is automatically shown to the user and retained in history.
 
-Use `tool_catalog` to discover local helpers, then inspect and call their current functions. Add reusable tools after checking them; the model API still exposes only `run_cell`. The [local-tool convention](docs/agent/README.md#local-tools) covers documentation, replacement and explicit persistence.
+The model API exposes only `run_cell`. The agent starts with no built-in local tool catalog or task-state registry; it can define reusable variables, helpers and tools directly in the persistent REPL as needed.
 
 Changes made in the live environment do not automatically update source files on disk.
 
@@ -32,7 +32,7 @@ From the repository root, configure `.env` with `OPENAI_API_KEY`; startup stops 
 # Python 3.12+, using the project's dependencies
 uv run --env-file .env experiments/repl_agent/python/main.py
 
-# Node 24+, no npm dependencies or build step
+# Node 24+ (install dependencies once in experiments/repl_agent/node via `npm ci`)
 node --env-file=.env experiments/repl_agent/node/main.js
 ```
 
@@ -48,13 +48,17 @@ Resuming a session reloads its recorded history without replaying old code. Vari
 | `OPENAI_BASE_URL` | Compatible Responses API endpoint | Python and Node |
 | `FIBONA_MODEL` | Model selection | Python and Node |
 | `FIBONA_SESSION` | Session file, or empty for in-memory history | Python and Node |
+| `FIBONA_REPL_ENV` | Dedicated package directory for Node REPL installs (defaults to an isolated temp dir) | Node |
 | `FIBONA_CONTEXT_TOKENS` | Local context window used for budgeting | Python and Node |
-| `FIBONA_REASONING_EFFORT` | Reasoning effort | Python |
-| `FIBONA_MAX_OUTPUT_TOKENS` | Maximum response size | Python |
-| `FIBONA_API_RETRIES` | SDK transport retries | Python |
-| `FIBONA_EXTRA_BODY` | Additional request body as a JSON object | Python |
+| `FIBONA_CONTEXT_RESERVE_TOKENS` | Reserve headroom before the compaction reminder (`context_window - reserve`, default 16384) | Python and Node |
+| `FIBONA_REASONING_EFFORT` | Reasoning effort | Python and Node |
+| `FIBONA_MAX_OUTPUT_TOKENS` | Maximum response size | Python and Node |
+| `FIBONA_API_RETRIES` | Transport retries for transient model request errors | Python and Node |
+| `FIBONA_EXTRA_BODY` | Additional request body as a JSON object | Python and Node |
 
 Model request defaults are grouped at the top of each agent in `model_options`; `context_window` sets the local context budget. Check both when changing models or providers. Other options can be changed in the agent source.
+
+Requests default `prompt_cache_key` to the owning session’s ID, keeping it stable across context resets, retries, recovery and session resume. Set `prompt_cache_key` in `model_options` or pass it to `request_model` to override this default; per-request options take precedence. Cache reuse depends on the model service and matching prompt content.
 
 ## Implementations
 
@@ -82,26 +86,26 @@ A session is an execution history, not a checkpoint of live memory or a complete
 ## Harbor evaluation
 
 Copy [eval/local.example.yaml](../../eval/local.example.yaml) (or `cluster.example.yaml`) to a private job YAML and select
-`agent: plugins.repl_agent:ReplAgent`. Set `model`, optional `base_url`, and
+`agent: plugins.repl_agent:ReplAgent` (Python) or `agent: plugins.repl_agent:NodeReplAgent` (Node). Set `model`, optional `base_url`, and
 `model_settings` for the chosen model; check its context window and output limit.
-Export `OPENAI_API_KEY` and configure workers and archive as described in the
-[eval README](../../eval/README.md), then run:
+Export `FIBONA_API_KEY` (optionally `FIBONA_BASE_URL`) and configure workers and archive as described in the
+[eval README](../../eval/README.md). The adapter translates these job settings to the REPL runtime's `OPENAI_*` variables; existing `OPENAI_*` environment defaults also work. Then run:
 
 ```sh
 make -C eval job CONFIG=/path/to/job.yaml
 ```
 
-The evaluation integration uses the Python agent. Explicit eval YAML settings override its environment defaults. Standalone use does not require eval.
+The evaluation integration supports both Python and Node agents, installing each into its own isolated runtime environment under `/installed-agent/`. Explicit eval YAML settings override environment defaults. Standalone use does not require eval.
 
 Trial artifacts are collected in `eval/experiments/<run>/jobs/<run>/<trial>/agent/`:
 `session.jsonl` (full recorded history), `console.txt`, `agent.py`, `instruction.txt`,
 `metrics.json` (usage and request latency), and `trajectory.json` (ATIF for `harbor view`).
 The trajectory projects model replies, tool results, nested cells and recovery diagnostics
 from the native session without modifying it; incomplete replies do not become executable
-tool calls. New sessions also record user-facing `display(...)` text, grouped with its owning action in the trajectory and retained in `console.txt`. The converter preserves full code and output without truncation; large traces may take longer to load. Older sessions without display records still require `console.txt` for that output. Missing usage remains unknown rather
+tool calls. The converter preserves full code and output without truncation; large traces may take longer to load. Missing usage remains unknown rather
 than zero. These files are included in the job archive.
 
-The timeline groups each model action with its display output and nested cell results. Request/cell timing, cell status, full timestamps and source snapshots remain in extension data, accessible in the trajectory JSON from Harbor’s Agent files tab; structured details and every parsed native record are retained in ATIF extension fields, including provider metadata and unknown event types. Missing or invalid timestamps remain unknown. Unreadable log fragments are retained as base64 with their line numbers. This preserves recorded evidence, not unrecorded external effects.
+The timeline groups each model action with its nested cell results (and any historical display records if present). Request/cell timing, cell status, full timestamps and source snapshots remain in extension data, accessible in the trajectory JSON from Harbor’s Agent files tab; structured details and every parsed native record are retained in ATIF extension fields, including provider metadata and unknown event types. Missing or invalid timestamps remain unknown. Unreadable log fragments are retained as base64 with their line numbers. This preserves recorded evidence, not unrecorded external effects.
 
 ## Further reading
 
