@@ -594,7 +594,7 @@ var agent_step = async function agent_step(items) {
             }
           }
         }
-        if (refused) return "refused";
+        if (refused) throw new Error("Model refused the request");
         calls = output.filter(item => item.type === "function_call");
         if (calls.length) break;
         if (has_reply) return "completed";

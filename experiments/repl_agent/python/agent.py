@@ -660,7 +660,7 @@ async def agent_step(items):
                                 print(part.refusal, file=console, flush=True)
                                 refused = True
                 if refused:
-                    return "refused"
+                    raise RuntimeError("Model refused the request")
                 calls = [item for item in response.output if item.type == "function_call"]
                 if calls:
                     break

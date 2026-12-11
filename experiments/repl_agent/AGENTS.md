@@ -35,7 +35,7 @@ Keep each language implementation in its own directory, with `main.*`, `repl.*`,
 | Step | Deliverable and evidence |
 | --- | --- |
 | REPL and minimal launcher | First-cell agent execution, persistent bindings, nesting, error propagation and cleanup |
-| Complete agent and recorded execution | Inspectable source, correct cell associations, distinct model/user output channels, deadlines and stable session ownership |
+| Complete agent and recorded execution | Inspectable source, correct cell associations, distinct model/user output channels and deadlines |
 | Session and projection | Append-only persistence, derived results, restart repair without replay |
 | Context and model steps | Explicit input, complete batch pairing, budget policy and safe response retries |
 | Work, recovery and self-modification | Independent recovery input, owned fallback and replacement through actual callers |
