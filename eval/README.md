@@ -28,7 +28,7 @@ See `local.example.yaml` (one machine), `cluster.beijing.example.yaml` (ECS work
 | `dataset` / `model` | As `harbor run -d` / `-m` take them. |
 | `base_url` | Optional model API endpoint. |
 | `agent` | Optional Harbor agent name or importable `module:Class`; defaults to `plugins.agent:Fibona`. |
-| `model_settings` | Optional: `reasoning_effort`, `max_output_tokens`, `api_retries`, `context_tokens`, `extra_body` (JSON request extensions). |
+| `model_settings` | Optional: `reasoning_effort`, `max_output_tokens`, `api_retries`, `context_tokens`, `context_reserve_tokens`, `extra_body` (JSON request extensions). |
 | `registry` | Optional: task images are mirrored here before the run and pulled from here, local or cluster; every machine's Docker must be logged in to it. Without it, tasks pull from upstream. |
 | `region` | Optional, default `cn-beijing`: where ECS workers and vePFS live. Elsewhere workers are reached over their EIPs and `registry` is not allowed. |
 | `vepfs` | Optional, cluster jobs: a vePFS mount service; ECS workers mount it at `/vepfs` and its MLP home directory at `/home/users`. |
@@ -41,6 +41,11 @@ See `local.example.yaml` (one machine), `cluster.beijing.example.yaml` (ECS work
 For adapters using the shared environment helper, explicit YAML values override environment defaults.
 `model_settings.xxx` maps to `FIBONA_XXX` (objects use JSON), `model` to `FIBONA_MODEL`, and
 `base_url` to `FIBONA_BASE_URL`; supported settings depend on the adapter.
+
+For the experimental REPL agents (`plugins.repl_agent:ReplAgent` and `plugins.repl_agent:NodeReplAgent`),
+see [experiments/repl_agent/README.md](../experiments/repl_agent/README.md). Each runs inside an isolated runtime under
+`/installed-agent/` (`/installed-agent/python-venv` for Python; `/installed-agent/node-repl-env` plus an offline
+`repl-node-npm-cache.tar.gz` bundle for Node).
 
 The default agent sends each trial's Harbor id as a `session-id` request header (through `OPENAI_CUSTOM_HEADERS`), so
 a third-party gateway that keeps a session on one upstream account can keep a trial's requests together. A retried

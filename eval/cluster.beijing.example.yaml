@@ -10,7 +10,8 @@ model_settings:                 # Shared model settings; omitted values use envi
   reasoning_effort: high        # Reasoning effort; supported values depend on the model and agent.
   max_output_tokens: 32768      # Per call, reasoning included, when the agent doesn't set one.
   api_retries: 8                # OpenAI client retries per call.
-  # context_tokens: 1048576     # Input + output budget for agents with a context-window policy.
+  # context_tokens: 1048576     # Context window for agents with a context-window policy.
+  # context_reserve_tokens: 16384  # Reserve headroom before compaction reminder (context_tokens - reserve).
   # extra_body: {}             # Optional JSON request extensions, interpreted by the model API.
 registry: fibona-cn-beijing.cr.volces.com/mlp   # Task images are mirrored here before the run and pulled from here.
 # vepfs: mount-f9c28f8d         # ECS workers mount vePFS at /vepfs (adds ~3 min) and /home/users as on MLP dev boxes;

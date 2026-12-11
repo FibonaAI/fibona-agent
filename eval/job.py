@@ -212,6 +212,12 @@ def main() -> int:
     # A local job's copy of dist and python, so another job rebuilding dist cannot change it mid-run.
     mount_source = tempfile.mkdtemp(prefix=f"fibona-{run}-") if config.local else "/opt/fibona"
     try:
+        if config.agent == "plugins.repl_agent:NodeReplAgent":
+            from plugins.repl_agent import prepare_node_dist
+
+            log("staging offline private Node bundle before allocating workers", "agent dist")
+            meta["private_node"] = prepare_node_dist(Path.cwd(), log=log)
+            write_meta()
         log(f"checking task images in {config.registry}" if config.registry else "skipped", step["images"])
         ensure_images(config, job_dir / "images.json", log)
         if not config.local:
